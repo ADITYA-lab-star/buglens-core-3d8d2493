@@ -3,9 +3,11 @@ import { useState } from "react";
 import { GitPullRequest, Loader2, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ApiKeyWarning } from "@/components/ApiKeyWarning";
+import { apiUrl } from "@/lib/api";
+import { getModelOption, parseApiKeyError } from "@/lib/models";
+import { isProviderReady, useApiKeyStatus } from "@/hooks/useApiKeyStatus";
 import { getIdToken } from "@/context/AuthContext";
-
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL ?? "https://buglens-core-3d8d2493.onrender.com";
 
 interface ImportPRProps {
   model: string;
@@ -17,17 +19,35 @@ interface ImportPRProps {
 export function ImportPR({ model, onStartAnalysis, onAnalysisComplete, onError }: ImportPRProps) {
   const [prUrl, setPrUrl] = useState("");
   const [loading, setLoading] = useState(false);
+  const [apiKeyWarning, setApiKeyWarning] = useState<string | null>(null);
+  const keyStatus = useApiKeyStatus();
+
+  React.useEffect(() => {
+    const selected = getModelOption(model);
+    if (isProviderReady(keyStatus, selected.provider)) {
+      setApiKeyWarning(null);
+    }
+  }, [model, keyStatus]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prUrl.trim() || loading) return;
 
+    const selected = getModelOption(model);
+    if (!isProviderReady(keyStatus, selected.provider)) {
+      setApiKeyWarning(
+        `Missing ${selected.providerName} API key. Add your ${selected.providerName} API key in Settings before analyzing a PR with ${selected.label}.`,
+      );
+      return;
+    }
+
+    setApiKeyWarning(null);
     setLoading(true);
     onStartAnalysis(prUrl.trim());
 
     try {
       const token = await getIdToken();
-      const res = await fetch(`${BACKEND_URL}/api/v1/reviews/analyze/pr`, {
+      const res = await fetch(apiUrl("/reviews/analyze/pr"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -41,7 +61,16 @@ export function ImportPR({ model, onStartAnalysis, onAnalysisComplete, onError }
 
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.detail ?? `Server returned status ${res.status}`);
+        const keyError = parseApiKeyError(errorData);
+        if (keyError) {
+          setApiKeyWarning(keyError.message);
+          if (keyError.code === "MISSING_API_KEY") {
+            void keyStatus.refresh();
+          }
+          onError(keyError.message);
+          return;
+        }
+        throw new Error(errorData.detail ?? errorData.message ?? `Server returned status ${res.status}`);
       }
 
       const data = await res.json();
@@ -96,6 +125,7 @@ export function ImportPR({ model, onStartAnalysis, onAnalysisComplete, onError }
           )}
         </Button>
       </div>
+      {apiKeyWarning && <ApiKeyWarning message={apiKeyWarning} />}
     </form>
   );
 }

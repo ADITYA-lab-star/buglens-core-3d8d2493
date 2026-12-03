@@ -10,6 +10,7 @@ import {
   AuthError,
 } from "firebase/auth";
 import { auth, googleProvider, githubProvider } from "../lib/firebase";
+import { clearApiKeyStatus } from "@/lib/apiKeyStore";
 
 interface AuthContextType {
   user: User | null;
@@ -28,7 +29,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let lastUid: string | null = null;
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      const nextUid = currentUser?.uid ?? null;
+      if (!nextUid || (lastUid && lastUid !== nextUid)) {
+        clearApiKeyStatus();
+      }
+      lastUid = nextUid;
       setUser(currentUser);
       setLoading(false);
     });
@@ -79,6 +86,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    clearApiKeyStatus();
     await signOut(auth);
   };
 

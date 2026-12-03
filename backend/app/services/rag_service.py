@@ -27,7 +27,11 @@ from typing import Any, AsyncIterator
 import httpx
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.core.config import settings
+from app.services.api_key_resolver import (
+    InvalidAPIKeyError,
+    MissingAPIKeyError,
+    sanitize_key_from_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +64,26 @@ CHUNK_OVERLAP        = 50
 # Embedding helpers
 # ---------------------------------------------------------------------------
 
+def _is_invalid_gemini_key(exc: Exception) -> bool:
+    if isinstance(exc, InvalidAPIKeyError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+        if status_code in (401, 403):
+            return True
+        if status_code == 400:
+            try:
+                body = exc.response.text
+            except Exception:
+                body = ""
+            text = f"{body} {exc}".upper()
+            if "API_KEY_INVALID" in text or "API KEY NOT VALID" in text:
+                return True
+    return False
+
+
 async def _embed_query(text: str, api_key: str) -> list[float]:
     """Embed a single query string using Gemini gemini-embedding-001 (3072-dim)."""
-    import asyncio
     max_retries = 3
     for attempt in range(max_retries):
         try:
@@ -82,15 +103,18 @@ async def _embed_query(text: str, api_key: str) -> list[float]:
                 resp.raise_for_status()
                 return resp.json()["embedding"]["values"]
         except Exception as exc:
+            if _is_invalid_gemini_key(exc):
+                raise InvalidAPIKeyError("gemini") from exc
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500 and exc.response.status_code != 429:
+                raise RuntimeError(f"Failed to embed query: {sanitize_key_from_message(str(exc), api_key)}") from exc
             if attempt < max_retries - 1:
                 await asyncio.sleep(2 ** attempt)
                 continue
-            raise RuntimeError(f"Failed to embed query: {exc}") from exc
+            raise RuntimeError(f"Failed to embed query: {sanitize_key_from_message(str(exc), api_key)}") from exc
 
 
 async def _embed_batch(texts: list[str], api_key: str) -> list[list[float]]:
     """Embed a batch of texts using batchEmbedContents (more efficient)."""
-    import asyncio
     requests_payload = [
         {
             "model": f"models/{EMBEDDING_MODEL}",
@@ -114,10 +138,14 @@ async def _embed_batch(texts: list[str], api_key: str) -> list[list[float]]:
                 resp.raise_for_status()
                 return [item["values"] for item in resp.json()["embeddings"]]
         except Exception as exc:
+            if _is_invalid_gemini_key(exc):
+                raise InvalidAPIKeyError("gemini") from exc
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500 and exc.response.status_code != 429:
+                raise RuntimeError(f"Batch embed failed: {sanitize_key_from_message(str(exc), api_key)}") from exc
             if attempt < max_retries - 1:
                 await asyncio.sleep(2 ** attempt)
                 continue
-            raise RuntimeError(f"Batch embed failed: {exc}") from exc
+            raise RuntimeError(f"Batch embed failed: {sanitize_key_from_message(str(exc), api_key)}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -174,12 +202,9 @@ class RAGService:
     # ------------------------------------------------------------------
 
     def _get_api_key(self, gemini_api_key: str | None) -> str:
-        key = gemini_api_key or settings.GEMINI_API_KEY
+        key = (gemini_api_key or "").strip()
         if not key:
-            raise RuntimeError(
-                "No Gemini API key available. Set GEMINI_API_KEY in .env "
-                "or add your own key in Settings."
-            )
+            raise MissingAPIKeyError("gemini", for_embeddings=True)
         return key
 
     # ------------------------------------------------------------------
@@ -231,9 +256,14 @@ class RAGService:
                     continue
                 try:
                     vector = await _embed_query(chunk_text, api_key)
+                except InvalidAPIKeyError:
+                    raise
                 except Exception as exc:
                     logger.warning(
-                        "Embedding failed for %s chunk %d: %s", file_path, idx, exc
+                        "Embedding failed for %s chunk %d: %s",
+                        file_path,
+                        idx,
+                        sanitize_key_from_message(str(exc), api_key),
                     )
                     continue
 
@@ -322,14 +352,23 @@ class RAGService:
 
             try:
                 vectors = await _embed_batch(texts, api_key)
+            except InvalidAPIKeyError as exc:
+                yield {
+                    "type": "error",
+                    "code": exc.code,
+                    "provider": exc.provider,
+                    "message": exc.message,
+                }
+                return
             except Exception as exc:
-                logger.warning("Batch embed failed (batch %d): %s", batch_num, exc)
+                sanitized_exc = sanitize_key_from_message(str(exc), api_key)
+                logger.warning("Batch embed failed (batch %d): %s", batch_num, sanitized_exc)
                 yield {
                     "type": "progress",
                     "phase": "embedding",
                     "batch": batch_num + 1,
                     "total_batches": total_batches,
-                    "warning": str(exc),
+                    "warning": sanitized_exc,
                 }
                 continue
 
@@ -388,8 +427,10 @@ class RAGService:
         # 1. Embed the user query
         try:
             query_vector = await _embed_query(user_query, api_key)
+        except InvalidAPIKeyError:
+            raise
         except Exception as exc:
-            raise RuntimeError(f"Failed to embed query: {exc}") from exc
+            raise RuntimeError(f"Failed to embed query: {sanitize_key_from_message(str(exc), api_key)}") from exc
 
         # 2. Run Atlas Vector Search pipeline
         #

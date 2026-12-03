@@ -17,6 +17,12 @@ from app.schemas.chat import (
     IngestRequest,
     IngestResponse,
 )
+from app.services.api_key_resolver import (
+    InvalidAPIKeyError,
+    resolve_chat_api_keys,
+    resolve_user_api_key,
+    sanitize_key_from_message,
+)
 from app.services.github_service import GitHubService
 from app.services.llm_factory import get_llm_service
 from app.services.rag_service import MAX_FILES_FRONTEND, RAGService
@@ -47,8 +53,8 @@ async def _rag_event_stream(
     body: ChatQueryRequest,
     db: AsyncIOMotorDatabase,
     uid: str,
-    gemini_api_key: str | None = None,
-    openai_api_key: str | None = None,
+    gemini_api_key: str,
+    llm_api_key: str,
 ) -> AsyncIterator[str]:
     """Core SSE generator shared by /query and /repository.
 
@@ -67,11 +73,15 @@ async def _rag_event_stream(
             body.query,
             uid=uid,
             gemini_api_key=gemini_api_key,
-            openai_api_key=openai_api_key,
         )
+    except InvalidAPIKeyError as exc:
+        payload = json.dumps({"code": exc.code, "provider": exc.provider, "message": exc.message})
+        yield f"event: error\ndata: {payload}\n\n"
+        yield "event: done\ndata: \n\n"
+        return
     except Exception as exc:
         logger.exception("Atlas vector search failed for '%s' (uid=%s)", body.repo_name, uid)
-        yield f"event: error\ndata: Vector search failed: {exc}\n\n"
+        yield f"event: error\ndata: Vector search failed: {sanitize_key_from_message(str(exc), gemini_api_key)}\n\n"
         yield "event: done\ndata: \n\n"
         return
 
@@ -102,13 +112,6 @@ async def _rag_event_stream(
     )
 
     # 4. Stream LLM tokens
-    llm_api_key = None
-    model_key = body.preferred_model.lower()
-    if any(x in model_key for x in ("openai", "gpt-4o", "gpt4", "gpt")):
-        llm_api_key = openai_api_key
-    elif any(x in model_key for x in ("gemini", "google", "gemini-1.5", "gemini-2.5")):
-        llm_api_key = gemini_api_key
-
     llm = get_llm_service(body.preferred_model, api_key=llm_api_key)
     try:
         async for token in llm.stream_chat_with_context(augmented_query):
@@ -116,9 +119,12 @@ async def _rag_event_stream(
             # (including embedded newlines, backslashes, etc.) that the
             # frontend can safely decode with JSON.parse().
             yield f"event: token\ndata: {json.dumps(token)}\n\n"
+    except InvalidAPIKeyError as exc:
+        payload = json.dumps({"code": exc.code, "provider": exc.provider, "message": exc.message})
+        yield f"event: error\ndata: {payload}\n\n"
     except Exception as exc:
         logger.exception("LLM streaming failed (model=%s)", body.preferred_model)
-        yield f"event: error\ndata: {str(exc)}\n\n"
+        yield f"event: error\ndata: {sanitize_key_from_message(str(exc), llm_api_key)}\n\n"
 
     yield "event: done\ndata: \n\n"
 
@@ -130,8 +136,7 @@ async def _github_ingest_stream(
     body: GitHubIngestRequest,
     db: AsyncIOMotorDatabase,
     uid: str,
-    gemini_api_key: str | None,
-    openai_api_key: str | None,
+    gemini_api_key: str,
 ) -> AsyncIterator[str]:
     """SSE generator for POST /ingest-github.
 
@@ -212,10 +217,19 @@ async def _github_ingest_stream(
         files,
         uid=uid,
         gemini_api_key=gemini_api_key,
-        openai_api_key=openai_api_key,
     ):
         if event["type"] == "error":
-            yield f"event: error\ndata: {json.dumps(event['message'])}\n\n"
+            if event.get("code") == "INVALID_API_KEY":
+                err_payload = json.dumps(
+                    {
+                        "code": event["code"],
+                        "provider": event["provider"],
+                        "message": event["message"],
+                    }
+                )
+                yield f"event: error\ndata: {err_payload}\n\n"
+            else:
+                yield f"event: error\ndata: {json.dumps(event['message'])}\n\n"
             yield "event: done\ndata: \n\n"
             return
         elif event["type"] == "done":
@@ -238,12 +252,7 @@ async def ingest_repository(
 ) -> IngestResponse:
     """Chunk, embed, and store a repository's source files in MongoDB (Atlas Vector Search)."""
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    gemini_api_key = None
-    openai_api_key = None
-    if user_settings:
-        gemini_api_key = user_settings.get("gemini_api_key")
-        openai_api_key = user_settings.get("openai_api_key")
+    _, gemini_api_key = await resolve_user_api_key(db, uid, "gemini", for_embeddings=True)
 
     rag = RAGService(db)
     try:
@@ -253,13 +262,14 @@ async def ingest_repository(
             files_as_dicts,
             uid=uid,
             gemini_api_key=gemini_api_key,
-            openai_api_key=openai_api_key,
         )
+    except InvalidAPIKeyError:
+        raise
     except Exception as exc:
         logger.exception("Ingestion failed for '%s'", body.repo_name)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Ingestion failed: {exc}",
+            detail=f"Ingestion failed: {sanitize_key_from_message(str(exc), gemini_api_key)}",
         )
 
     return IngestResponse(
@@ -289,15 +299,10 @@ async def ingest_github_repository(
         error    — JSON-encoded error message string
     """
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    gemini_api_key = None
-    openai_api_key = None
-    if user_settings:
-        gemini_api_key = user_settings.get("gemini_api_key")
-        openai_api_key = user_settings.get("openai_api_key")
+    _, gemini_api_key = await resolve_user_api_key(db, uid, "gemini", for_embeddings=True)
 
     return StreamingResponse(
-        _github_ingest_stream(body, db, uid, gemini_api_key, openai_api_key),
+        _github_ingest_stream(body, db, uid, gemini_api_key),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -336,18 +341,15 @@ async def query_repository(
 ) -> StreamingResponse:
     """RAG-powered chat — legacy route. Prefer /repository for new clients."""
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    gemini_api_key = None
-    openai_api_key = None
-    if user_settings:
-        gemini_api_key = user_settings.get("gemini_api_key")
-        openai_api_key = user_settings.get("openai_api_key")
+    gemini_api_key, _, llm_api_key = await resolve_chat_api_keys(db, uid, body.preferred_model)
 
     return StreamingResponse(
         _rag_event_stream(
-            body, db, uid,
+            body,
+            db,
+            uid,
             gemini_api_key=gemini_api_key,
-            openai_api_key=openai_api_key,
+            llm_api_key=llm_api_key,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -378,18 +380,15 @@ async def repository_chat(
         error   — inline error message
     """
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    gemini_api_key = None
-    openai_api_key = None
-    if user_settings:
-        gemini_api_key = user_settings.get("gemini_api_key")
-        openai_api_key = user_settings.get("openai_api_key")
+    gemini_api_key, _, llm_api_key = await resolve_chat_api_keys(db, uid, body.preferred_model)
 
     return StreamingResponse(
         _rag_event_stream(
-            body, db, uid,
+            body,
+            db,
+            uid,
             gemini_api_key=gemini_api_key,
-            openai_api_key=openai_api_key,
+            llm_api_key=llm_api_key,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

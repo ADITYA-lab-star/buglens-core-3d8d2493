@@ -1,16 +1,22 @@
 import { AppShell } from "@/components/app-shell";
+import { RepoChatPanel } from "@/components/RepoChat";
 
 export function Repositories() {
   return (
     <AppShell crumbs={[{ label: "BugLens", to: "/" }, { label: "Repositories" }]}>
-      <div className="mx-auto max-w-7xl px-6 py-8 animate-in fade-in duration-500">
-        <h1 className="text-3xl font-bold tracking-tight">Repositories</h1>
-        <p className="text-muted-foreground mt-2">Manage your connected repositories here.</p>
-        <div className="mt-8 rounded-xl border border-dashed border-border bg-muted/20 p-12 text-center flex flex-col items-center justify-center min-h-[400px]">
-          <h3 className="mt-4 text-lg font-semibold">Coming Soon</h3>
-          <p className="mt-2 text-sm text-muted-foreground max-w-sm mx-auto">
-            Repository management features are currently under development.
-          </p>
+      <div className="flex h-[calc(100dvh-3.5rem)] flex-col bg-background">
+        <div className="shrink-0 border-b border-border bg-card/30 px-4 py-4 sm:px-6">
+          <div className="mx-auto max-w-4xl">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">
+              Repository Q&amp;A
+            </h1>
+            <p className="mt-1 text-xs sm:text-sm text-muted-foreground">
+              Index a GitHub repository and ask AI questions grounded in your codebase.
+            </p>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1">
+          <RepoChatPanel isActive layout="page" />
         </div>
       </div>
     </AppShell>

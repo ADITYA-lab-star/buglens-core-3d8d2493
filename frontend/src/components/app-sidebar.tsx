@@ -48,16 +48,6 @@ export function AppSidebar() {
           );
         })}
       </nav>
-
-      <div className="m-3 rounded-lg border border-sidebar-border bg-card/40 p-3">
-        <p className="text-xs font-medium text-foreground">Free plan</p>
-        <p className="mt-1 text-[11px] text-muted-foreground">
-          120 / 500 reviews used this month
-        </p>
-        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
-          <div className="h-full w-[24%] rounded-full bg-primary" />
-        </div>
-      </div>
     </aside>
   );
 }

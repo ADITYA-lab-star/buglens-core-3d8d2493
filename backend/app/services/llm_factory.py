@@ -12,46 +12,65 @@ All AI calls use real provider SDKs with the keys from app.core.config.
 import json
 import logging
 from abc import ABC, abstractmethod
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import httpx
 
-from app.core.config import settings
 from app.core.prompts import (
     CODE_REVIEW_SYSTEM_PROMPT,
     RAG_CHAT_SYSTEM_PROMPT,
     STREAMING_REVIEW_SYSTEM_PROMPT,
+    STRUCTURED_FINDINGS_SYSTEM_PROMPT,
+)
+from app.services.api_key_resolver import (
+    InvalidAPIKeyError,
+    MissingAPIKeyError,
+    ProviderName,
+    normalize_provider,
+    sanitize_key_from_message,
 )
 
 logger = logging.getLogger(__name__)
 
+
 def _sanitize_error(exc: Exception, active_key: str | None = None) -> str:
     """Ensure API keys are never leaked into error messages."""
-    import re
-    msg = str(exc)
-    keys_to_redact = [settings.GEMINI_API_KEY, settings.OPENAI_API_KEY, settings.ANTHROPIC_API_KEY]
-    if active_key:
-        keys_to_redact.append(active_key)
-    for key in keys_to_redact:
-        if key and len(key) > 5:
-            msg = msg.replace(key, "***REDACTED***")
-    # Redact common key patterns, including masked/partially-masked keys (e.g. sk-proj-******enai)
-    patterns = [
-        r"AIzaSy[a-zA-Z0-9\-_\*]{10,}",
-        r"sk-(?:proj-)?[a-zA-Z0-9\-_\*]{10,}",
-        r"sk-ant-[a-zA-Z0-9\-_\*]{10,}",
-        r"gh[oprs]_[a-zA-Z0-9\-_\*]{10,}",
-    ]
-    for pattern in patterns:
-        msg = re.sub(pattern, "***REDACTED***", msg)
-    return msg
+    return sanitize_key_from_message(str(exc), active_key)
 
-# ---------------------------------------------------------------------------
-# Lazy OpenAI client (avoids import errors if openai not installed)
-# ---------------------------------------------------------------------------
-def _openai_client():
-    from openai import AsyncOpenAI
-    return AsyncOpenAI(api_key=settings.OPENAI_API_KEY or "dummy-key")
+
+def _build_findings_user_prompt(
+    review_text: str, language: str, file_name: str | None = None
+) -> str:
+    file_line = f"File: {file_name}\n" if file_name else ""
+    return f"Language: {language}\n{file_line}\nCode review text:\n{review_text}"
+
+
+def _is_invalid_api_key_exception(provider: ProviderName, exc: Exception) -> bool:
+    """Return True when *exc* represents an API key rejection from *provider*."""
+    if isinstance(exc, InvalidAPIKeyError):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and isinstance(exc, httpx.HTTPStatusError):
+        status_code = exc.response.status_code
+
+    if status_code in (401, 403):
+        return True
+
+    if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+        return True
+
+    if provider == "gemini" and status_code == 400:
+        body = ""
+        if isinstance(exc, httpx.HTTPStatusError):
+            try:
+                body = exc.response.text
+            except Exception:
+                body = ""
+        text = f"{body} {exc}".upper()
+        if "API_KEY_INVALID" in text or "API KEY NOT VALID" in text:
+            return True
+
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +93,15 @@ class LLMService(ABC):
         async for token in self.stream_analysis(augmented_prompt, language):
             yield token
 
+    async def extract_findings(
+        self,
+        review_text: str,
+        language: str,
+        file_name: str | None = None,
+    ) -> Any:
+        """Extract structured findings JSON (or raw text for strict validation)."""
+        return None
+
 
 # ---------------------------------------------------------------------------
 # OpenAI
@@ -83,11 +111,13 @@ class OpenAIService(LLMService):
     MODEL_EMBED = "text-embedding-3-small"
 
     def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or settings.OPENAI_API_KEY
+        self.api_key = (api_key or "").strip()
+        if not self.api_key:
+            raise MissingAPIKeyError("openai")
 
     def _client(self):
         from openai import AsyncOpenAI
-        return AsyncOpenAI(api_key=self.api_key or "dummy-key")
+        return AsyncOpenAI(api_key=self.api_key)
 
     async def analyze_code(self, code: str, language: str) -> dict:
         client = self._client()
@@ -106,7 +136,9 @@ class OpenAIService(LLMService):
             raw = resp.choices[0].message.content or "{}"
             return json.loads(raw)
         except Exception as exc:
-            logger.exception("OpenAI analyze_code failed")
+            if _is_invalid_api_key_exception("openai", exc):
+                raise InvalidAPIKeyError("openai") from exc
+            logger.error("OpenAI analyze_code failed: %s", _sanitize_error(exc, self.api_key))
             raise RuntimeError(f"OpenAI analyze_code error: {_sanitize_error(exc, self.api_key)}") from exc
 
     async def stream_analysis(self, code: str, language: str) -> AsyncIterator[str]:
@@ -128,7 +160,9 @@ class OpenAIService(LLMService):
                 if delta:
                     yield delta
         except Exception as exc:
-            logger.exception("OpenAI stream_analysis failed")
+            if _is_invalid_api_key_exception("openai", exc):
+                raise InvalidAPIKeyError("openai") from exc
+            logger.error("OpenAI stream_analysis failed: %s", _sanitize_error(exc, self.api_key))
             yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
 
     async def stream_chat_with_context(
@@ -151,8 +185,36 @@ class OpenAIService(LLMService):
                 if delta:
                     yield delta
         except Exception as exc:
-            logger.exception("OpenAI stream_chat_with_context failed")
+            if _is_invalid_api_key_exception("openai", exc):
+                raise InvalidAPIKeyError("openai") from exc
+            logger.error("OpenAI stream_chat_with_context failed: %s", _sanitize_error(exc, self.api_key))
             yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
+
+    async def extract_findings(
+        self,
+        review_text: str,
+        language: str,
+        file_name: str | None = None,
+    ) -> Any:
+        client = self._client()
+        user_msg = _build_findings_user_prompt(review_text, language, file_name)
+        try:
+            resp = await client.chat.completions.create(
+                model=self.MODEL_CHAT,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": STRUCTURED_FINDINGS_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=0.0,
+                max_tokens=1200,
+            )
+            return resp.choices[0].message.content or ""
+        except Exception as exc:
+            if _is_invalid_api_key_exception("openai", exc):
+                raise InvalidAPIKeyError("openai") from exc
+            logger.warning("OpenAI extract_findings failed: %s", _sanitize_error(exc, self.api_key))
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -163,11 +225,13 @@ class ClaudeService(LLMService):
     MODEL   = "claude-3-5-sonnet-20241022"
 
     def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or settings.ANTHROPIC_API_KEY
+        self.api_key = (api_key or "").strip()
+        if not self.api_key:
+            raise MissingAPIKeyError("anthropic")
 
     def _headers(self) -> dict:
         return {
-            "x-api-key": self.api_key or "dummy-key",
+            "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         }
@@ -187,7 +251,9 @@ class ClaudeService(LLMService):
                 raw = resp.json()["content"][0]["text"]
                 return json.loads(raw)
         except Exception as exc:
-            logger.exception("Claude analyze_code failed")
+            if _is_invalid_api_key_exception("anthropic", exc):
+                raise InvalidAPIKeyError("anthropic") from exc
+            logger.error("Claude analyze_code failed: %s", _sanitize_error(exc, self.api_key))
             raise RuntimeError(f"Claude analyze_code error: {_sanitize_error(exc, self.api_key)}") from exc
 
     async def stream_analysis(self, code: str, language: str) -> AsyncIterator[str]:
@@ -217,7 +283,9 @@ class ClaudeService(LLMService):
                             except json.JSONDecodeError:
                                 continue
         except Exception as exc:
-            logger.exception("Claude stream_analysis failed")
+            if _is_invalid_api_key_exception("anthropic", exc):
+                raise InvalidAPIKeyError("anthropic") from exc
+            logger.error("Claude stream_analysis failed: %s", _sanitize_error(exc, self.api_key))
             yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
 
     async def stream_chat_with_context(
@@ -248,8 +316,35 @@ class ClaudeService(LLMService):
                             except json.JSONDecodeError:
                                 continue
         except Exception as exc:
-            logger.exception("Claude stream_chat_with_context failed")
+            if _is_invalid_api_key_exception("anthropic", exc):
+                raise InvalidAPIKeyError("anthropic") from exc
+            logger.error("Claude stream_chat_with_context failed: %s", _sanitize_error(exc, self.api_key))
             yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
+
+    async def extract_findings(
+        self,
+        review_text: str,
+        language: str,
+        file_name: str | None = None,
+    ) -> Any:
+        user_msg = _build_findings_user_prompt(review_text, language, file_name)
+        payload = {
+            "model": self.MODEL,
+            "max_tokens": 1200,
+            "temperature": 0.0,
+            "system": STRUCTURED_FINDINGS_SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": user_msg}],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                resp = await client.post(self.API_URL, headers=self._headers(), json=payload)
+                resp.raise_for_status()
+                return resp.json()["content"][0]["text"]
+        except Exception as exc:
+            if _is_invalid_api_key_exception("anthropic", exc):
+                raise InvalidAPIKeyError("anthropic") from exc
+            logger.warning("Claude extract_findings failed: %s", _sanitize_error(exc, self.api_key))
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -260,14 +355,15 @@ class GeminiService(LLMService):
     MODEL     = "gemini-flash-latest"
 
     def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or settings.GEMINI_API_KEY
+        self.api_key = (api_key or "").strip()
+        if not self.api_key:
+            raise MissingAPIKeyError("gemini")
 
     def _generate_url(self, stream: bool = False) -> str:
         action = "streamGenerateContent" if stream else "generateContent"
-        api_key = self.api_key or "dummy-key"
         if stream:
-            return f"{self.BASE_URL}/{self.MODEL}:{action}?alt=sse&key={api_key}"
-        return f"{self.BASE_URL}/{self.MODEL}:{action}?key={api_key}"
+            return f"{self.BASE_URL}/{self.MODEL}:{action}?alt=sse&key={self.api_key}"
+        return f"{self.BASE_URL}/{self.MODEL}:{action}?key={self.api_key}"
 
     def _build_payload(self, system_prompt: str, user_msg: str, max_tokens: int = 1500, json_mode: bool = False) -> dict:
         payload = {
@@ -349,22 +445,23 @@ class GeminiService(LLMService):
                             continue
                         raise
             except httpx.HTTPStatusError as exc:
+                if _is_invalid_api_key_exception("gemini", exc):
+                    raise InvalidAPIKeyError("gemini") from exc
                 if exc.response.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
-                logger.exception("Gemini analyze_code failed")
+                logger.error("Gemini analyze_code failed: %s", _sanitize_error(exc, self.api_key))
                 raise RuntimeError(f"Gemini analyze_code error: {_sanitize_error(exc, self.api_key)}") from exc
             except Exception as exc:
+                if _is_invalid_api_key_exception("gemini", exc):
+                    raise InvalidAPIKeyError("gemini") from exc
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
-                logger.exception("Gemini analyze_code failed")
+                logger.error("Gemini analyze_code failed: %s", _sanitize_error(exc, self.api_key))
                 raise RuntimeError(f"Gemini analyze_code error: {_sanitize_error(exc, self.api_key)}") from exc
 
-    async def stream_analysis(self, code: str, language: str) -> AsyncIterator[str]:
-        user_msg = f"Language: {language}\n\n```\n{code}\n```"
-        payload  = self._build_payload(STREAMING_REVIEW_SYSTEM_PROMPT, user_msg, max_tokens=2000)
-        
+    async def _stream_with_retries(self, payload: dict, context_label: str) -> AsyncIterator[str]:
         import asyncio
         max_retries = 3
         for attempt in range(max_retries):
@@ -372,8 +469,10 @@ class GeminiService(LLMService):
                 async with httpx.AsyncClient(timeout=120) as client:
                     async with client.stream("POST", self._generate_url(stream=True), json=payload) as resp:
                         if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
-                            pass # Let it fall through to retry
+                            pass  # Let it fall through to retry
                         else:
+                            if resp.status_code >= 400:
+                                await resp.aread()
                             resp.raise_for_status()
                             async for line in resp.aiter_lines():
                                 if line.startswith("data: "):
@@ -388,71 +487,65 @@ class GeminiService(LLMService):
                                         continue
                             return
             except Exception as exc:
+                if _is_invalid_api_key_exception("gemini", exc):
+                    raise InvalidAPIKeyError("gemini") from exc
                 if attempt < max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
-                logger.exception("Gemini stream_analysis failed")
+                logger.error("Gemini %s failed: %s", context_label, _sanitize_error(exc, self.api_key))
                 yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
                 return
-                
+
             await asyncio.sleep(2 ** attempt)
+
+    async def stream_analysis(self, code: str, language: str) -> AsyncIterator[str]:
+        user_msg = f"Language: {language}\n\n```\n{code}\n```"
+        payload = self._build_payload(STREAMING_REVIEW_SYSTEM_PROMPT, user_msg, max_tokens=2000)
+        async for text in self._stream_with_retries(payload, "stream_analysis"):
+            yield text
 
     async def stream_chat_with_context(
         self, augmented_prompt: str, language: str = "natural_language"
     ) -> AsyncIterator[str]:
         payload = self._build_payload(RAG_CHAT_SYSTEM_PROMPT, augmented_prompt, max_tokens=2000)
-        
-        import asyncio
-        max_retries = 3
-        for attempt in range(max_retries):
-            try:
-                async with httpx.AsyncClient(timeout=120) as client:
-                    async with client.stream("POST", self._generate_url(stream=True), json=payload) as resp:
-                        if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries - 1:
-                            pass # Let it fall through to retry
-                        else:
-                            resp.raise_for_status()
-                            async for line in resp.aiter_lines():
-                                if line.startswith("data: "):
-                                    data_str = line[6:]
-                                    try:
-                                        chunk = json.loads(data_str)
-                                        candidate = chunk.get("candidates", [{}])[0]
-                                        text = self._extract_text_from_candidate(candidate)
-                                        if text:
-                                            yield text
-                                    except json.JSONDecodeError:
-                                        continue
-                            return # Success, exit generator completely
-            except Exception as exc:
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(2 ** attempt)
-                    continue
-                logger.exception("Gemini stream_chat_with_context failed")
-                yield f"\n\n[Error: {_sanitize_error(exc, self.api_key)}]"
-                return
-            
-            # Reached here only if status code was retryable
-            await asyncio.sleep(2 ** attempt)
+        async for text in self._stream_with_retries(payload, "stream_chat_with_context"):
+            yield text
+
+    async def extract_findings(
+        self,
+        review_text: str,
+        language: str,
+        file_name: str | None = None,
+    ) -> Any:
+        user_msg = _build_findings_user_prompt(review_text, language, file_name)
+        payload = self._build_payload(
+            STRUCTURED_FINDINGS_SYSTEM_PROMPT,
+            user_msg,
+            max_tokens=2048,
+            json_mode=True,
+        )
+        payload["generationConfig"]["temperature"] = 0.0
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                resp = await client.post(self._generate_url(stream=False), json=payload)
+                resp.raise_for_status()
+                candidate = resp.json().get("candidates", [{}])[0]
+                return self._extract_text_from_candidate(candidate)
+        except Exception as exc:
+            if _is_invalid_api_key_exception("gemini", exc):
+                raise InvalidAPIKeyError("gemini") from exc
+            logger.warning("Gemini extract_findings failed: %s", _sanitize_error(exc, self.api_key))
+            return None
 
 
 # ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
 def get_llm_service(model_name: str, api_key: str | None = None) -> LLMService:
-    """Return the correct LLMService for *model_name*.
-
-    Accepted values (case-insensitive):
-        openai, gpt-4o, gpt4  → OpenAIService
-        claude, anthropic      → ClaudeService
-        gemini, google         → GeminiService
-    """
-    key = model_name.lower()
-    if key in ("openai", "gpt-4o", "gpt4", "gpt"):
+    """Return the correct LLMService for *model_name* using the provided *api_key*."""
+    provider = normalize_provider(model_name)
+    if provider == "openai":
         return OpenAIService(api_key=api_key)
-    if key in ("claude", "anthropic", "claude-3-5"):
+    if provider == "anthropic":
         return ClaudeService(api_key=api_key)
-    if key in ("gemini", "google", "gemini-1.5", "gemini-2.5"):
-        return GeminiService(api_key=api_key)
-    logger.warning("Unknown model '%s', defaulting to OpenAI.", model_name)
-    return OpenAIService(api_key=api_key)
+    return GeminiService(api_key=api_key)

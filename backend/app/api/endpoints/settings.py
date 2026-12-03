@@ -15,6 +15,7 @@ DB Schema (user_settings collection)
     "github_access_token":   str,
     "openai_api_key":        str,
     "gemini_api_key":        str,
+    "anthropic_api_key":     str,
 }
 """
 
@@ -40,9 +41,32 @@ MASK_PLACEHOLDER = "••••••••••••••••••••
 # Utilities
 # ---------------------------------------------------------------------------
 
+def _is_configured(val: str | None) -> bool:
+    """Return True if a stored credential is non-empty after trimming."""
+    return bool(val and val.strip())
+
+
 def _mask_value(val: str | None) -> str:
     """Return masked placeholder if value is non-empty, otherwise empty string."""
-    return MASK_PLACEHOLDER if val else ""
+    return MASK_PLACEHOLDER if _is_configured(val) else ""
+
+
+def _build_settings_response(settings_doc: dict) -> UserSettingsResponse:
+    """Serialize a user_settings document with masked keys and configured flags."""
+    openai_key = settings_doc.get("openai_api_key")
+    gemini_key = settings_doc.get("gemini_api_key")
+    anthropic_key = settings_doc.get("anthropic_api_key")
+    return UserSettingsResponse(
+        webhook_secret=settings_doc.get("webhook_secret", ""),
+        github_webhook_secret=settings_doc.get("github_webhook_secret", ""),
+        github_access_token=_mask_value(settings_doc.get("github_access_token")),
+        openai_api_key=_mask_value(openai_key),
+        gemini_api_key=_mask_value(gemini_key),
+        anthropic_api_key=_mask_value(anthropic_key),
+        openai_configured=_is_configured(openai_key),
+        gemini_configured=_is_configured(gemini_key),
+        anthropic_configured=_is_configured(anthropic_key),
+    )
 
 
 def _generate_display_secret(uid: str) -> str:
@@ -77,6 +101,7 @@ def _build_default_settings(uid: str) -> dict:
         "github_access_token": "",
         "openai_api_key": "",
         "gemini_api_key": "",
+        "anthropic_api_key": "",
     }
 
 
@@ -109,13 +134,7 @@ async def get_user_settings(
         settings_doc["github_webhook_secret"] = new_secret
         logger.info("Back-filled github_webhook_secret for uid=%s", uid)
 
-    return UserSettingsResponse(
-        webhook_secret=settings_doc.get("webhook_secret", ""),
-        github_webhook_secret=settings_doc.get("github_webhook_secret", ""),
-        github_access_token=_mask_value(settings_doc.get("github_access_token")),
-        openai_api_key=_mask_value(settings_doc.get("openai_api_key")),
-        gemini_api_key=_mask_value(settings_doc.get("gemini_api_key")),
-    )
+    return _build_settings_response(settings_doc)
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +150,8 @@ async def update_user_settings(
     """Create or update settings for the authenticated user.
 
     Masked values (``••••••••••••••••••••••••``) are ignored — only real new
-    values overwrite the stored credential.
+    values overwrite the stored credential. Sending an empty string removes the
+    stored key, and omitted fields leave existing values unchanged.
     """
     uid = current_user["uid"]
 
@@ -142,23 +162,33 @@ async def update_user_settings(
         logger.info("Auto-created settings for uid=%s during update", uid)
 
     # Back-fill github_webhook_secret for legacy documents
-    if not settings_doc.get("github_webhook_secret"):
+    had_webhook_secret = bool(settings_doc.get("github_webhook_secret"))
+    if not had_webhook_secret:
         settings_doc["github_webhook_secret"] = generate_webhook_secret()
 
-    # Build update payload — skip masked/unchanged fields
+    # Build update payload — trim whitespace and skip masked/omitted fields
     update_fields: dict[str, str] = {}
 
-    for field in ("github_access_token", "openai_api_key", "gemini_api_key"):
+    for field in (
+        "github_access_token",
+        "openai_api_key",
+        "gemini_api_key",
+        "anthropic_api_key",
+    ):
         value = getattr(payload, field, None)
-        if value is not None and value != MASK_PLACEHOLDER:
-            update_fields[field] = value
+        if value is not None:
+            trimmed = value.strip()
+            if trimmed != MASK_PLACEHOLDER:
+                update_fields[field] = trimmed
 
     # Allow the user to explicitly rotate their own webhook secret
-    if payload.github_webhook_secret is not None and payload.github_webhook_secret != MASK_PLACEHOLDER:
-        update_fields["github_webhook_secret"] = payload.github_webhook_secret
+    if payload.github_webhook_secret is not None:
+        trimmed_secret = payload.github_webhook_secret.strip()
+        if trimmed_secret and trimmed_secret != MASK_PLACEHOLDER:
+            update_fields["github_webhook_secret"] = trimmed_secret
 
     # Ensure github_webhook_secret is persisted if it was just back-filled
-    if "github_webhook_secret" not in update_fields and not settings_doc.get("github_webhook_secret"):
+    if "github_webhook_secret" not in update_fields and not had_webhook_secret:
         update_fields["github_webhook_secret"] = settings_doc["github_webhook_secret"]
 
     if update_fields:
@@ -166,10 +196,4 @@ async def update_user_settings(
         logger.info("Updated settings for uid=%s | keys=%s", uid, list(update_fields.keys()))
         settings_doc = await db.user_settings.find_one({"uid": uid})
 
-    return UserSettingsResponse(
-        webhook_secret=settings_doc.get("webhook_secret", ""),
-        github_webhook_secret=settings_doc.get("github_webhook_secret", ""),
-        github_access_token=_mask_value(settings_doc.get("github_access_token")),
-        openai_api_key=_mask_value(settings_doc.get("openai_api_key")),
-        gemini_api_key=_mask_value(settings_doc.get("gemini_api_key")),
-    )
+    return _build_settings_response(settings_doc)

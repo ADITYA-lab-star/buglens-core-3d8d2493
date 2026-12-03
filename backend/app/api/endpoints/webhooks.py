@@ -9,6 +9,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
 from app.db.mongo import get_mongo_db
+from app.services.api_key_resolver import sanitize_key_from_message
 from app.services.github_service import GitHubService
 from app.services.llm_factory import get_llm_service
 
@@ -91,6 +92,7 @@ async def process_pr_review_background_task(
     github_access_token: str | None,
     gemini_api_key: str | None,
     openai_api_key: str | None,
+    anthropic_api_key: str | None = None,
 ):
     """Background task to fetch diff, analyze code with fallbacks, and post comment."""
     logger.info("Background task started for PR #%s in %s", pull_number, repo_full_name)
@@ -108,20 +110,21 @@ async def process_pr_review_background_task(
 
     # Try Gemini first, fallback to others only if they have valid keys configured.
     models_to_try = []
-    gemini_key = gemini_api_key or settings.GEMINI_API_KEY
-    if gemini_key and gemini_key != "dummy-key":
-        models_to_try.append(("gemini", gemini_api_key))
+    gemini_key = (gemini_api_key or settings.GEMINI_API_KEY or "").strip()
+    if gemini_key:
+        models_to_try.append(("gemini", gemini_key))
         
-    openai_key = openai_api_key or settings.OPENAI_API_KEY
-    if openai_key and openai_key != "dummy-key":
-        models_to_try.append(("openai", openai_api_key))
+    openai_key = (openai_api_key or settings.OPENAI_API_KEY or "").strip()
+    if openai_key:
+        models_to_try.append(("openai", openai_key))
         
-    claude_key = getattr(settings, "ANTHROPIC_API_KEY", "")
-    if claude_key and claude_key != "dummy-key":
-        models_to_try.append(("claude", None))
+    claude_key = (anthropic_api_key or getattr(settings, "ANTHROPIC_API_KEY", "") or "").strip()
+    if claude_key:
+        models_to_try.append(("claude", claude_key))
         
     if not models_to_try:
-        models_to_try.append(("gemini", None))
+        logger.error("No LLM API keys configured for webhook PR #%s.", pull_number)
+        return
     analysis = None
     
     for attempt in range(1, 4):
@@ -133,7 +136,12 @@ async def process_pr_review_background_task(
                 logger.info("Successfully analyzed PR #%s using %s (Attempt %s)", pull_number, model_name, attempt)
                 break
             except Exception as exc:
-                logger.warning("LLM %s failed on attempt %s: %s", model_name, attempt, exc)
+                logger.warning(
+                    "LLM %s failed on attempt %s: %s",
+                    model_name,
+                    attempt,
+                    sanitize_key_from_message(str(exc), api_key),
+                )
                 
         if analysis:
             break
@@ -180,6 +188,7 @@ async def github_webhook(
     github_access_token = settings.GITHUB_ACCESS_TOKEN
     gemini_api_key = None
     openai_api_key = None
+    anthropic_api_key = None
 
     if user_id:
         user_settings = await db.user_settings.find_one({"uid": user_id})
@@ -192,6 +201,7 @@ async def github_webhook(
             github_access_token = user_settings.get("github_access_token") or github_access_token
             gemini_api_key = user_settings.get("gemini_api_key") or None
             openai_api_key = user_settings.get("openai_api_key") or None
+            anthropic_api_key = user_settings.get("anthropic_api_key") or None
         else:
             logger.warning("No user settings found for user_id=%s.", user_id)
 
@@ -225,6 +235,7 @@ async def github_webhook(
         github_access_token=github_access_token,
         gemini_api_key=gemini_api_key,
         openai_api_key=openai_api_key,
+        anthropic_api_key=anthropic_api_key,
     )
     
     return {"status": "queued", "message": f"PR #{pull_number} review started in the background."}

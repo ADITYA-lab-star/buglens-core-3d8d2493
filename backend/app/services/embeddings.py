@@ -79,13 +79,9 @@ async def get_embedding(
     gemini_api_key: str | None = None,
     openai_api_key: str | None = None,
 ) -> list[float]:
-    """Return an embedding vector for *text*.
-
-    Uses Gemini gemini-embedding-2 if a Gemini API key is available,
-    otherwise falls back to OpenAI text-embedding-3-small.
-    """
-    g_key = gemini_api_key or settings.GEMINI_API_KEY
-    o_key = openai_api_key or settings.OPENAI_API_KEY
+    """Return an embedding vector for *text* using explicitly provided keys."""
+    g_key = (gemini_api_key or "").strip()
+    o_key = (openai_api_key or "").strip()
 
     if g_key:
         try:
