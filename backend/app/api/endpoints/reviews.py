@@ -1,3 +1,4 @@
+import json
 import logging
 
 import re
@@ -9,6 +10,15 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.core.config import settings
 from app.db.mongo import get_mongo_db
 from app.schemas.review import ReviewRequest, ReviewResponse, PRReviewRequest
+from app.services.api_key_resolver import (
+    InvalidAPIKeyError,
+    resolve_user_api_key,
+    sanitize_key_from_message,
+)
+from app.services.insights_service import (
+    extract_and_record_stream_insight,
+    record_review_insight,
+)
 from app.services.llm_factory import get_llm_service
 from app.api.dependencies.auth import get_firebase_user
 
@@ -29,25 +39,18 @@ async def analyze_code(
     performance_tips, clean_code_suggestions, and severity_level.
     """
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    
-    api_key = None
-    if user_settings:
-        model_key = request.preferred_model.lower()
-        if any(x in model_key for x in ("openai", "gpt-4o", "gpt4", "gpt")):
-            api_key = user_settings.get("openai_api_key")
-        elif any(x in model_key for x in ("gemini", "google", "gemini-1.5", "gemini-2.5")):
-            api_key = user_settings.get("gemini_api_key")
-
+    _, api_key = await resolve_user_api_key(db, uid, request.preferred_model)
     llm = get_llm_service(request.preferred_model, api_key=api_key)
 
     try:
         analysis: dict = await llm.analyze_code(request.code, request.language)
+    except InvalidAPIKeyError:
+        raise
     except Exception as exc:
         logger.exception("LLM analyze_code failed (model=%s)", request.preferred_model)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI analysis failed: {exc}",
+            detail=f"AI analysis failed: {sanitize_key_from_message(str(exc), api_key)}",
         )
 
     # Validate expected keys are present (LLM may hallucinate missing fields)
@@ -77,6 +80,18 @@ async def analyze_code(
         logger.error("Failed to persist review to database: %s", exc)
         review_id = None
 
+    await record_review_insight(
+        db,
+        uid=uid,
+        source="analyze",
+        model=request.preferred_model,
+        language=request.language,
+        repository_name=request.repository_name,
+        file_name=request.file_name,
+        findings_payload=analysis,
+        review_id=review_id,
+    )
+
     return ReviewResponse(
         id                    = review_id,
         bugs                  = bugs,
@@ -104,28 +119,41 @@ async def stream_review(
         error  — fatal error; data contains the message
     """
     uid = current_user["uid"]
-    user_settings = await db.user_settings.find_one({"uid": uid})
-    
-    api_key = None
-    if user_settings:
-        model_key = request.preferred_model.lower()
-        if any(x in model_key for x in ("openai", "gpt-4o", "gpt4", "gpt")):
-            api_key = user_settings.get("openai_api_key")
-        elif any(x in model_key for x in ("gemini", "google", "gemini-1.5", "gemini-2.5")):
-            api_key = user_settings.get("gemini_api_key")
-
+    _, api_key = await resolve_user_api_key(db, uid, request.preferred_model)
     llm = get_llm_service(request.preferred_model, api_key=api_key)
 
     async def _sse_generator():
+        chunks: list[str] = []
+        stream_failed = False
         try:
             async for token in llm.stream_analysis(request.code, request.language):
+                chunks.append(token)
                 # Escape newlines so the SSE data field stays on one line
                 safe = token.replace("\n", "\\n")
                 yield f"event: token\ndata: {safe}\n\n"
+        except InvalidAPIKeyError as exc:
+            stream_failed = True
+            payload = json.dumps(
+                {"code": exc.code, "provider": exc.provider, "message": exc.message}
+            )
+            yield f"event: error\ndata: {payload}\n\n"
         except Exception as exc:
+            stream_failed = True
             logger.exception("SSE stream_analysis error")
-            yield f"event: error\ndata: {exc}\n\n"
+            yield f"event: error\ndata: {sanitize_key_from_message(str(exc), api_key)}\n\n"
         finally:
+            if not stream_failed and chunks:
+                await extract_and_record_stream_insight(
+                    db,
+                    llm=llm,
+                    uid=uid,
+                    model=request.preferred_model,
+                    language=request.language,
+                    review_text="".join(chunks),
+                    repository_name=request.repository_name,
+                    file_name=request.file_name,
+                    source="snippet",
+                )
             yield "event: done\ndata: \n\n"
 
     return StreamingResponse(_sse_generator(), media_type="text/event-stream")
@@ -149,6 +177,8 @@ async def analyze_pr(
     owner, repo, pull_number = match.groups()
 
     uid = current_user["uid"]
+    # Validate user's AI provider key BEFORE any GitHub fetch or DB write.
+    _, api_key = await resolve_user_api_key(db, uid, request.preferred_model)
     user_settings = await db.user_settings.find_one({"uid": uid})
 
     github_access_token = settings.GITHUB_ACCESS_TOKEN
@@ -173,6 +203,8 @@ async def analyze_pr(
                 )
             resp.raise_for_status()
             diff_content = resp.text
+        except HTTPException:
+            raise
         except httpx.HTTPStatusError as exc:
             logger.exception("GitHub API error: %s", exc)
             raise HTTPException(
@@ -192,23 +224,17 @@ async def analyze_pr(
             detail="The PR diff is empty."
         )
 
-    api_key = None
-    if user_settings:
-        model_key = request.preferred_model.lower()
-        if any(x in model_key for x in ("openai", "gpt-4o", "gpt4", "gpt")):
-            api_key = user_settings.get("openai_api_key")
-        elif any(x in model_key for x in ("gemini", "google", "gemini-1.5", "gemini-2.5")):
-            api_key = user_settings.get("gemini_api_key")
-
     # 3. Pass raw diff string to existing LLM review function
     llm = get_llm_service(request.preferred_model, api_key=api_key)
     try:
         analysis: dict = await llm.analyze_code(diff_content, "diff")
+    except InvalidAPIKeyError:
+        raise
     except Exception as exc:
         logger.exception("LLM analyze_code failed for PR diff (model=%s)", request.preferred_model)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI analysis failed: {exc}",
+            detail=f"AI analysis failed: {sanitize_key_from_message(str(exc), api_key)}",
         )
 
     bugs = analysis.get("bugs", [])
@@ -235,6 +261,18 @@ async def analyze_pr(
     except Exception as exc:
         logger.error("Failed to persist PR review to database: %s", exc)
         review_id = None
+
+    await record_review_insight(
+        db,
+        uid=uid,
+        source="pr",
+        model=request.preferred_model,
+        language="diff",
+        repository_name=f"{owner}/{repo}",
+        file_name=None,
+        findings_payload=analysis,
+        review_id=review_id,
+    )
 
     return ReviewResponse(
         id=review_id,

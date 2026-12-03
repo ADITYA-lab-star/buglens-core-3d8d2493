@@ -5,11 +5,49 @@
  * environments (dev → staging → prod) requires a single change.
  */
 
-// In production (Netlify), set the VITE_API_URL environment variable to the
-// Render backend URL, e.g. https://buglens-api.onrender.com/api/v1
-// In local dev, it falls back to localhost automatically — no .env needed.
-export const API_BASE_URL: string =
-  import.meta.env.VITE_API_URL || "https://buglens-core-3d8d2493.onrender.com/api/v1";
+const DEFAULT_BACKEND_ORIGIN = "https://buglens-core-3d8d2493.onrender.com";
+
+function stripTrailingSlashes(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
+export function resolveApiUrls(env?: {
+  viteApiUrl?: string;
+  viteBackendUrl?: string;
+}): { apiBaseUrl: string; backendRootUrl: string } {
+  const source = env ?? {
+    viteApiUrl: import.meta.env.VITE_API_URL,
+    viteBackendUrl: import.meta.env.VITE_BACKEND_URL,
+  };
+  const envApiUrl = (source.viteApiUrl ?? "").trim();
+  const envBackendUrl = (source.viteBackendUrl ?? "").trim();
+
+  if (envApiUrl) {
+    const normalizedApi = stripTrailingSlashes(envApiUrl);
+    const apiBaseUrl = normalizedApi.endsWith("/api/v1")
+      ? normalizedApi
+      : `${normalizedApi}/api/v1`;
+    const backendRootUrl = envBackendUrl
+      ? stripTrailingSlashes(envBackendUrl)
+      : apiBaseUrl.replace(/\/api\/v1$/, "");
+    return { apiBaseUrl, backendRootUrl };
+  }
+
+  const root = stripTrailingSlashes(envBackendUrl || DEFAULT_BACKEND_ORIGIN);
+  const backendRootUrl = root.endsWith("/api/v1") ? root.replace(/\/api\/v1$/, "") : root;
+  const apiBaseUrl = `${backendRootUrl}/api/v1`;
+  return { apiBaseUrl, backendRootUrl };
+}
+
+const resolvedUrls = resolveApiUrls();
+
+export const API_BASE_URL: string = resolvedUrls.apiBaseUrl;
+export const BACKEND_URL: string = resolvedUrls.backendRootUrl;
+
+export function apiUrl(path: string): string {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
 
 // ---------------------------------------------------------------------------
 // Shared types that mirror the FastAPI Pydantic schemas
@@ -71,6 +109,47 @@ export interface ChatQueryRequest {
   repo_name: string;
   query: string;
   preferred_model?: string;
+}
+
+export type InsightsDays = 7 | 30 | 90;
+
+export type InsightCategory =
+  | "bug"
+  | "security"
+  | "performance"
+  | "maintainability"
+  | "style";
+
+export type InsightSeverity = "critical" | "high" | "medium" | "low";
+
+export interface CodeHealthInsights {
+  days: number;
+  analyzed_reviews_count: number;
+  unanalyzed_reviews_count: number;
+  total_findings_count: number;
+  counts_by_category: Record<InsightCategory, number>;
+  counts_by_severity: Record<InsightSeverity, number>;
+  trend: Array<{
+    date: string;
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    total: number;
+    analyzed_reviews: number;
+  }>;
+  top_recurring_issues: Array<{
+    title: string;
+    category: InsightCategory;
+    severity: InsightSeverity;
+    count: number;
+  }>;
+  top_hotspots: Array<{
+    name: string;
+    kind: "file" | "repository";
+    findings_count: number;
+    critical_high_count: number;
+  }>;
 }
 
 // ---------------------------------------------------------------------------

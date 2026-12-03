@@ -19,7 +19,8 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { oneLight, vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { useTheme } from "@/components/theme-provider";
 import {
   LibraryBig,
   Send,
@@ -41,7 +42,10 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { API_BASE_URL } from "@/lib/api";
+import { ApiKeyWarning } from "@/components/ApiKeyWarning";
+import { apiUrl } from "@/lib/api";
+import { AI_MODELS, getModelOption, parseApiKeyError, type ApiKeyErrorPayload } from "@/lib/models";
+import { useApiKeyStatus, type ApiKeyStatusState } from "@/hooks/useApiKeyStatus";
 import { getIdToken } from "@/context/AuthContext";
 import { RepoIngest } from "@/components/RepoIngest";
 
@@ -65,19 +69,49 @@ export interface RepoMessage {
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL ?? "https://buglens-core-3d8d2493.onrender.com";
-
-const MODELS = [
-  { id: "gemini", label: "Gemini 2.5", badge: "Google" },
-  { id: "openai", label: "GPT-4o", badge: "OpenAI" },
-  { id: "claude", label: "Claude 3.5", badge: "Anthropic" },
-];
-
 function uid() {
   return Math.random().toString(36).slice(2);
 }
 
 // ─── Markdown renderer ────────────────────────────────────────────────────────
+
+// Extend oneLight with WCAG AA (>= 4.5:1) contrast colors on #ffffff
+const wcagLightPrism: Record<string, React.CSSProperties> = {
+  ...oneLight,
+  'code[class*="language-"]': {
+    ...oneLight['code[class*="language-"]'],
+    background: "#ffffff",
+    color: "#1f2937",
+  },
+  'pre[class*="language-"]': {
+    ...oneLight['pre[class*="language-"]'],
+    background: "#ffffff",
+    color: "#1f2937",
+  },
+  comment: { ...oneLight.comment, color: "#4b5563" },
+  prolog: { ...oneLight.prolog, color: "#4b5563" },
+  cdata: { ...oneLight.cdata, color: "#4b5563" },
+  string: { ...oneLight.string, color: "#15803d" },
+  char: { ...oneLight.char, color: "#15803d" },
+  builtin: { ...oneLight.builtin, color: "#15803d" },
+  inserted: { ...oneLight.inserted, color: "#15803d" },
+  regex: { ...oneLight.regex, color: "#15803d" },
+  "attr-value": { ...oneLight["attr-value"], color: "#15803d" },
+  property: { ...oneLight.property, color: "#b91c1c" },
+  tag: { ...oneLight.tag, color: "#b91c1c" },
+  symbol: { ...oneLight.symbol, color: "#b91c1c" },
+  deleted: { ...oneLight.deleted, color: "#b91c1c" },
+  important: { ...oneLight.important, color: "#b91c1c" },
+  keyword: { ...oneLight.keyword, color: "#7e22ce" },
+  variable: { ...oneLight.variable, color: "#1d4ed8" },
+  operator: { ...oneLight.operator, color: "#1d4ed8" },
+  function: { ...oneLight.function, color: "#1d4ed8" },
+  "attr-name": { ...oneLight["attr-name"], color: "#b45309" },
+  "class-name": { ...oneLight["class-name"], color: "#b45309" },
+  boolean: { ...oneLight.boolean, color: "#b45309" },
+  constant: { ...oneLight.constant, color: "#b45309" },
+  number: { ...oneLight.number, color: "#b45309" },
+};
 
 interface MarkdownProps {
   content: string;
@@ -85,6 +119,9 @@ interface MarkdownProps {
 }
 
 function MarkdownContent({ content, isStreaming }: MarkdownProps) {
+  const { theme } = useTheme();
+  const isLight = theme === "light";
+
   return (
     <div className="repo-markdown prose-sm min-w-0">
       <ReactMarkdown
@@ -99,7 +136,7 @@ function MarkdownContent({ content, isStreaming }: MarkdownProps) {
             if (isInline) {
               return (
                 <code
-                  className="mx-0.5 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[12px] text-primary"
+                  className="mx-0.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[12px] text-accent-foreground dark:bg-muted/60 dark:text-primary"
                   {...props}
                 >
                   {children}
@@ -116,14 +153,14 @@ function MarkdownContent({ content, isStreaming }: MarkdownProps) {
                   <CopyButton text={String(children).replace(/\n$/, "")} />
                 </div>
                 <SyntaxHighlighter
-                  style={vscDarkPlus}
+                  style={isLight ? wcagLightPrism : vscDarkPlus}
                   language={lang}
                   PreTag="div"
                   customStyle={{
                     margin: 0,
                     borderRadius: 0,
                     fontSize: "12.5px",
-                    background: "oklch(0.16 0.018 285)",
+                    background: isLight ? "#ffffff" : "oklch(0.16 0.018 285)",
                     padding: "14px 16px",
                   }}
                 >
@@ -300,7 +337,7 @@ function SourcesAccordion({ sources }: { sources: ContextChunk[] }) {
                   sim {(1 - chunk.distance).toFixed(2)}
                 </span>
               </div>
-              <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[#1a1b26] p-2 font-mono text-[10px] text-muted-foreground leading-relaxed scrollbar-thin">
+              <pre className="mt-1.5 max-h-24 overflow-y-auto rounded border border-border/40 bg-muted/50 p-2 font-mono text-[10px] text-foreground/85 leading-relaxed scrollbar-thin">
                 {chunk.document.slice(0, 300)}
                 {chunk.document.length > 300 ? "…" : ""}
               </pre>
@@ -394,6 +431,7 @@ function RepoChatBubble({ msg }: { msg: RepoMessage }) {
 interface RepoSelectorProps {
   collections: string[];
   isLoading: boolean;
+  error: string | null;
   value: string;
   onChange: (v: string) => void;
   onRefresh: () => void;
@@ -402,6 +440,7 @@ interface RepoSelectorProps {
 function RepoSelector({
   collections,
   isLoading,
+  error,
   value,
   onChange,
   onRefresh,
@@ -417,49 +456,75 @@ function RepoSelector({
     return () => document.removeEventListener("mousedown", handleClick);
   }, []);
 
-  const displayValue = value || "Select a repository…";
-  const isEmpty = collections.length === 0 && !isLoading;
+  const displayValue =
+    value || (error ? "Failed to load repositories" : "Select a repository…");
+  const isEmpty = collections.length === 0 && !isLoading && !error;
 
   return (
     <div ref={ref} className="relative flex-1 min-w-0">
       <button
         id="repo-selector-btn"
+        type="button"
         onClick={() => setOpen((p) => !p)}
         disabled={isLoading}
+        aria-label="Select repository"
         className={cn(
           "flex w-full items-center gap-2 rounded-lg border bg-card/50 px-3 py-2 text-left text-sm transition-colors",
-          "hover:bg-card focus:outline-none",
-          value
-            ? "border-primary/30 text-foreground"
-            : "border-border/60 text-muted-foreground",
+          "hover:bg-card focus:outline-none disabled:cursor-not-allowed disabled:opacity-75",
+          error && !value
+            ? "border-destructive/40 text-destructive"
+            : value
+              ? "border-primary/30 text-foreground"
+              : "border-border/60 text-muted-foreground",
           open && "border-primary/50 ring-1 ring-primary/20"
         )}
       >
-        <Database className={cn("size-4 shrink-0", value ? "text-primary" : "text-muted-foreground/60")} />
+        <Database
+          className={cn(
+            "size-4 shrink-0",
+            error && !value
+              ? "text-destructive"
+              : value
+                ? "text-primary"
+                : "text-muted-foreground/60"
+          )}
+        />
         <span className="flex-1 truncate text-sm">
           {isLoading ? "Loading repositories…" : displayValue}
         </span>
         {isLoading ? (
           <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
         ) : (
-          <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+          <ChevronDown
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              open && "rotate-180"
+            )}
+          />
         )}
       </button>
 
       {open && (
         <div className="absolute left-0 top-full z-30 mt-1 w-full rounded-xl border border-border bg-popover/98 py-1 shadow-2xl backdrop-blur-sm">
-          {isEmpty ? (
+          {error ? (
+            <div className="px-4 py-4 text-center">
+              <AlertCircle className="mx-auto mb-2 size-6 text-destructive/80" />
+              <p className="text-xs font-medium text-destructive">Failed to load repositories</p>
+              <p className="mt-1 text-[11px] text-muted-foreground break-words">{error}</p>
+            </div>
+          ) : isEmpty ? (
             <div className="px-4 py-6 text-center">
               <Database className="mx-auto mb-2 size-8 text-muted-foreground/30" />
               <p className="text-xs font-medium text-muted-foreground">No repositories ingested</p>
               <p className="mt-1 text-[11px] text-muted-foreground/60">
-                Run <code className="font-mono text-primary/70">python ingest.py</code> to index a repo
+                Use the <span className="font-semibold text-primary">+</span> button to index a GitHub repository.
               </p>
             </div>
           ) : (
             collections.map((col) => (
               <button
                 key={col}
+                type="button"
                 onClick={() => {
                   onChange(col);
                   setOpen(false);
@@ -476,7 +541,11 @@ function RepoSelector({
           )}
           <div className="border-t border-border/50 px-2 py-1.5">
             <button
-              onClick={() => { onRefresh(); setOpen(false); }}
+              type="button"
+              onClick={() => {
+                onRefresh();
+                setOpen(false);
+              }}
               className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground"
             >
               <RefreshCw className="size-3" />
@@ -493,13 +562,16 @@ function RepoSelector({
 
 function RepoChatEmptyState({
   hasRepo,
+  layout = "panel",
   onSelect,
 }: {
   hasRepo: boolean;
+  layout?: "panel" | "page";
   onSelect: (q: string) => void;
 }) {
+  const isPage = layout === "page";
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-4 px-8 text-center">
+    <div className="flex h-full flex-col items-center justify-center gap-4 px-4 py-8 text-center sm:px-8">
       <div className="relative">
         <div className="grid size-16 place-items-center rounded-2xl bg-gradient-to-br from-primary/20 to-primary/5 ring-1 ring-primary/20">
           <LibraryBig className="size-7 text-primary" />
@@ -509,15 +581,20 @@ function RepoChatEmptyState({
         </div>
       </div>
       <div className="space-y-1.5">
-        <h3 className="text-base font-semibold text-foreground">Repository Q&A</h3>
-        <p className="text-xs text-muted-foreground leading-relaxed max-w-52">
+        <h3 className="text-base font-semibold text-foreground">Repository Q&amp;A</h3>
+        <p className={cn("text-xs text-muted-foreground leading-relaxed", isPage ? "max-w-md sm:text-sm" : "max-w-52")}>
           {hasRepo
             ? "Ask anything about the selected codebase. The AI will search the indexed code to answer."
             : "Select an ingested repository above, then ask any question about it."}
         </p>
       </div>
       {hasRepo && (
-        <div className="mt-1 grid gap-2 w-full max-w-xs">
+        <div
+          className={cn(
+            "mt-2 grid w-full gap-2",
+            isPage ? "max-w-2xl grid-cols-1 sm:grid-cols-3" : "max-w-xs grid-cols-1"
+          )}
+        >
           {[
             "How does authentication work?",
             "What does the LLM factory do?",
@@ -527,7 +604,7 @@ function RepoChatEmptyState({
               key={q}
               type="button"
               onClick={() => onSelect(q)}
-              className="rounded-lg border border-border/60 bg-card/40 px-3 py-2 text-left transition-colors hover:bg-card/80 hover:border-primary/30 cursor-pointer"
+              className="rounded-lg border border-border/60 bg-card/40 px-3 py-2.5 text-left transition-colors hover:bg-card/80 hover:border-primary/30 cursor-pointer"
             >
               <p className="text-xs text-muted-foreground">{q}</p>
             </button>
@@ -540,36 +617,80 @@ function RepoChatEmptyState({
 
 // ─── Model picker (inline) ────────────────────────────────────────────────────
 
+function getMissingChatKeyMessage(modelId: string, keyStatus: ApiKeyStatusState): string | null {
+  if (!keyStatus.isLoaded || keyStatus.isLoading || keyStatus.error) {
+    return null;
+  }
+  const selected = getModelOption(modelId);
+  const hasModelKey = keyStatus.status[selected.provider];
+  const hasGeminiKey = keyStatus.status.gemini;
+
+  if (selected.provider === "gemini") {
+    if (!hasGeminiKey) {
+      return "Missing Gemini API key. Add your Gemini API key in Settings to use Repository Q&A with Gemini 2.5.";
+    }
+    return null;
+  }
+
+  if (!hasModelKey && !hasGeminiKey) {
+    return `Missing ${selected.providerName} and Gemini API keys. Chatting with ${selected.label} requires your ${selected.providerName} key plus a Gemini key for embeddings.`;
+  }
+  if (!hasModelKey) {
+    return `Missing ${selected.providerName} API key. Add your ${selected.providerName} API key in Settings before using ${selected.label}.`;
+  }
+  if (!hasGeminiKey) {
+    return `Missing Gemini API key. Repository search requires a Gemini API key for embeddings, even when using ${selected.label}.`;
+  }
+  return null;
+}
+
 function InlineModelPicker({
   value,
   onChange,
+  keyStatus,
 }: {
   value: string;
   onChange: (v: string) => void;
+  keyStatus: ApiKeyStatusState;
 }) {
+  const showMissingBadges = keyStatus.isLoaded && !keyStatus.isLoading && !keyStatus.error;
+
   return (
-    <div className="flex items-center gap-1">
-      {MODELS.map((m) => (
-        <button
-          key={m.id}
-          onClick={() => onChange(m.id)}
-          className={cn(
-            "rounded-md px-2 py-1 text-[10px] font-mono font-medium transition-colors",
-            value === m.id
-              ? "bg-primary/20 text-primary ring-1 ring-primary/30"
-              : "text-muted-foreground/60 hover:text-muted-foreground hover:bg-muted/40"
-          )}
-        >
-          {m.label}
-        </button>
-      ))}
+    <div className="flex flex-wrap items-center gap-1">
+      {AI_MODELS.map((m) => {
+        const missingProviderKey = showMissingBadges && !keyStatus.status[m.provider];
+        return (
+          <button
+            key={m.id}
+            type="button"
+            onClick={() => onChange(m.id)}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-mono font-medium transition-colors",
+              value === m.id
+                ? "bg-primary/20 text-primary ring-1 ring-primary/30"
+                : "text-muted-foreground/70 hover:text-muted-foreground hover:bg-muted/40"
+            )}
+          >
+            <span>{m.label}</span>
+            {missingProviderKey && (
+              <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-sans text-amber-700 dark:text-amber-300">
+                No key
+              </span>
+            )}
+          </button>
+        );
+      })}
     </div>
   );
 }
 
 // ─── useRepoChat hook ─────────────────────────────────────────────────────────
 
-function useRepoChat(repoName: string, model: string) {
+function useRepoChat(
+  repoName: string,
+  model: string,
+  onApiKeyError?: (err: ApiKeyErrorPayload, query: string) => void,
+) {
   const [messages, setMessages] = useState<RepoMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -604,11 +725,11 @@ function useRepoChat(repoName: string, model: string) {
 
       try {
         const token = await getIdToken();
-        const res = await fetch(`${BACKEND_URL}/api/v1/chat/repository`, {
+        const res = await fetch(apiUrl("/chat/repository"), {
           method: "POST",
-          headers: { 
+          headers: {
             "Content-Type": "application/json",
-            ...(token ? { Authorization: `Bearer ${token}` } : {})
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
             repo_name: repoName,
@@ -619,7 +740,14 @@ function useRepoChat(repoName: string, model: string) {
         });
 
         if (!res.ok) {
-          throw new Error(`Server responded ${res.status}: ${await res.text()}`);
+          const text = await res.text();
+          const keyErr = parseApiKeyError(text);
+          if (keyErr) {
+            setMessages((prev) => prev.filter((m) => m.id !== userMsg.id && m.id !== assistantId));
+            onApiKeyError?.(keyErr, query);
+            return;
+          }
+          throw new Error(`Server responded ${res.status}: ${text}`);
         }
 
         const reader = res.body?.getReader();
@@ -679,6 +807,14 @@ function useRepoChat(repoName: string, model: string) {
                 )
               );
             } else if (eventType === "error") {
+              const keyErr = parseApiKeyError(dataLine);
+              if (keyErr) {
+                setMessages((prev) =>
+                  prev.filter((m) => m.id !== userMsg.id && m.id !== assistantId)
+                );
+                onApiKeyError?.(keyErr, query);
+                return;
+              }
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantId
@@ -719,7 +855,7 @@ function useRepoChat(repoName: string, model: string) {
         setIsStreaming(false);
       }
     },
-    [repoName, model, isStreaming]
+    [repoName, model, isStreaming, onApiKeyError]
   );
 
   const stopStream = useCallback(() => {
@@ -747,14 +883,20 @@ function useRepoChat(repoName: string, model: string) {
 
 // ─── Main exported component ──────────────────────────────────────────────────
 
+const COLLECTIONS_TIMEOUT_MS = 15_000;
+
 interface RepoChatPanelProps {
   /** Whether this panel is the currently active tab (for auto-focus) */
-  isActive: boolean;
+  isActive?: boolean;
+  /** Layout variant: compact side panel or full-page view */
+  layout?: "panel" | "page";
 }
 
-export function RepoChatPanel({ isActive }: RepoChatPanelProps) {
+export function RepoChatPanel({ isActive = true, layout = "panel" }: RepoChatPanelProps) {
+  const isPage = layout === "page";
   const [collections, setCollections] = useState<string[]>([]);
-  const [collectionsLoading, setCollectionsLoading] = useState(false);
+  const [collectionsLoading, setCollectionsLoading] = useState(true);
+  const [collectionsError, setCollectionsError] = useState<string | null>(null);
   const [selectedRepo, setSelectedRepo] = useState<string>(() => {
     return typeof localStorage !== "undefined"
       ? (localStorage.getItem("buglens_repo_name") ?? "")
@@ -763,16 +905,37 @@ export function RepoChatPanel({ isActive }: RepoChatPanelProps) {
   const [model, setModel] = useState("gemini");
   const [inputValue, setInputValue] = useState("");
   const [showIngest, setShowIngest] = useState(false);
+  const [apiKeyWarning, setApiKeyWarning] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const collectionsAbortRef = useRef<AbortController | null>(null);
+  const keyStatus = useApiKeyStatus();
+
+  const handleChatApiKeyError = useCallback(
+    (err: ApiKeyErrorPayload, query: string) => {
+      setApiKeyWarning(err.message);
+      setInputValue((prev) => prev || query);
+      if (err.code === "MISSING_API_KEY") {
+        void keyStatus.refresh();
+      }
+    },
+    [keyStatus],
+  );
 
   const { messages, isStreaming, sendMessage, stopStream, clearMessages } =
-    useRepoChat(selectedRepo, model);
+    useRepoChat(selectedRepo, model, handleChatApiKeyError);
+
+  useEffect(() => {
+    if (!getMissingChatKeyMessage(model, keyStatus)) {
+      setApiKeyWarning(null);
+    }
+  }, [model, keyStatus]);
 
   // ── Persist repo selection
   useEffect(() => {
-    if (selectedRepo)
+    if (selectedRepo) {
       localStorage.setItem("buglens_repo_name", selectedRepo);
+    }
   }, [selectedRepo]);
 
   // ── Scroll to bottom
@@ -780,41 +943,73 @@ export function RepoChatPanel({ isActive }: RepoChatPanelProps) {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // ── Focus input when tab becomes active
+  // ── Focus input when tab/page becomes active
   useEffect(() => {
     if (isActive) {
-      setTimeout(() => textareaRef.current?.focus(), 50);
+      const timer = setTimeout(() => textareaRef.current?.focus(), 50);
+      return () => clearTimeout(timer);
     }
   }, [isActive]);
 
-  // ── Fetch ChromaDB collections
+  // ── Fetch collections with timeout + explicit error handling
   const fetchCollections = useCallback(async () => {
+    collectionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    collectionsAbortRef.current = controller;
+
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, COLLECTIONS_TIMEOUT_MS);
+
     setCollectionsLoading(true);
+    setCollectionsError(null);
+
     try {
       const token = await getIdToken();
-      const res = await fetch(`${BACKEND_URL}/api/v1/chat/collections`, {
+      const res = await fetch(apiUrl("/chat/collections"), {
         headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
-        }
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: controller.signal,
       });
-      if (res.ok) {
-        const data = await res.json();
-        setCollections(data.collections ?? []);
-        // Auto-select first collection if nothing is selected
-        if (!selectedRepo && data.collections?.length) {
-          setSelectedRepo(data.collections[0]);
-        }
+
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        throw new Error(detail || `Failed to load repositories (HTTP ${res.status})`);
       }
-    } catch {
-      /* backend offline — silently ignore */
+
+      const data = await res.json();
+      const nextCollections: string[] = Array.isArray(data.collections) ? data.collections : [];
+      setCollections(nextCollections);
+      setSelectedRepo((prev) =>
+        prev && nextCollections.includes(prev) ? prev : (nextCollections[0] ?? "")
+      );
+    } catch (err: unknown) {
+      if ((err as { name?: string }).name === "AbortError" && !timedOut) {
+        return;
+      }
+      const message = timedOut
+        ? "Timed out while loading repositories. Please try again."
+        : err instanceof Error && err.message
+          ? err.message
+          : "Failed to load repositories.";
+      setCollectionsError(message);
     } finally {
-      setCollectionsLoading(false);
+      clearTimeout(timeoutId);
+      if (collectionsAbortRef.current === controller) {
+        setCollectionsLoading(false);
+      }
     }
-  }, [selectedRepo]);
+  }, []);
 
   useEffect(() => {
     fetchCollections();
-  }, []);
+    return () => {
+      collectionsAbortRef.current?.abort();
+    };
+  }, [fetchCollections]);
 
   // ── Auto-grow textarea
   useEffect(() => {
@@ -824,12 +1019,24 @@ export function RepoChatPanel({ isActive }: RepoChatPanelProps) {
     ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
   }, [inputValue]);
 
+  const submitQuery = (q: string, clearTypedInput: boolean) => {
+    const trimmed = q.trim();
+    if (!trimmed || !selectedRepo || isStreaming) return;
+    const missingMsg = getMissingChatKeyMessage(model, keyStatus);
+    if (missingMsg) {
+      setApiKeyWarning(missingMsg);
+      return;
+    }
+    setApiKeyWarning(null);
+    if (clearTypedInput) {
+      setInputValue("");
+    }
+    sendMessage(trimmed);
+  };
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const q = inputValue.trim();
-    if (!q || !selectedRepo || isStreaming) return;
-    setInputValue("");
-    sendMessage(q);
+    submitQuery(inputValue, true);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -840,147 +1047,277 @@ export function RepoChatPanel({ isActive }: RepoChatPanelProps) {
   };
 
   const canSend = !!inputValue.trim() && !!selectedRepo && !isStreaming;
+  const containerWidthClass = isPage ? "mx-auto w-full max-w-4xl" : "w-full";
 
   return (
     <div className="flex h-full flex-col">
-      {/* ── Header: repo selector + ingest toggle ──────────────────── */}
+      {/* ── Header: repo selector + refresh + ingest toggle ──────────── */}
       <div className="shrink-0 border-b border-border bg-card/20">
-        <div className="flex items-center gap-2 px-4 py-2.5">
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-2 py-2.5 sm:flex-nowrap",
+            isPage ? "px-4 sm:px-6" : "px-4",
+            containerWidthClass
+          )}
+        >
           <RepoSelector
             collections={collections}
             isLoading={collectionsLoading}
+            error={collectionsError}
             value={selectedRepo}
             onChange={setSelectedRepo}
             onRefresh={fetchCollections}
           />
-          {/* Index Repo toggle */}
-          <button
-            id="repo-index-toggle-btn"
-            onClick={() => setShowIngest((v) => !v)}
-            title="Index a GitHub repository"
-            className={cn(
-              "flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs transition-colors",
-              showIngest
-                ? "border-primary/40 bg-primary/10 text-primary"
-                : "border-border/60 bg-card/50 text-muted-foreground hover:bg-card hover:text-foreground"
-            )}
-          >
-            <Plus className="size-3.5" />
-          </button>
-          {messages.length > 0 && (
+          <div className="flex shrink-0 items-center gap-2">
+            {/* Refresh button */}
             <button
-              id="repo-clear-chat-btn"
-              onClick={clearMessages}
-              title="Clear conversation"
-              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 bg-card/50 px-2.5 py-2 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+              id="repo-refresh-btn"
+              type="button"
+              onClick={fetchCollections}
+              disabled={collectionsLoading}
+              title="Refresh repositories"
+              aria-label="Refresh repositories"
+              className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 bg-card/50 px-2.5 py-2 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <RotateCcw className="size-3.5" />
+              <RefreshCw className={cn("size-3.5", collectionsLoading && "animate-spin")} />
+              {isPage && <span className="hidden sm:inline">Refresh</span>}
             </button>
-          )}
+
+            {/* Index Repo toggle */}
+            <button
+              id="repo-index-toggle-btn"
+              type="button"
+              onClick={() => setShowIngest((v) => !v)}
+              title="Index a GitHub repository"
+              aria-label="Index a GitHub repository"
+              className={cn(
+                "flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs transition-colors",
+                showIngest
+                  ? "border-primary/40 bg-primary/10 text-primary"
+                  : "border-border/60 bg-card/50 text-muted-foreground hover:bg-card hover:text-foreground"
+              )}
+            >
+              <Plus className="size-3.5" />
+              {isPage && <span className="hidden sm:inline">Index Repo</span>}
+            </button>
+
+            {messages.length > 0 && (
+              <button
+                id="repo-clear-chat-btn"
+                type="button"
+                onClick={clearMessages}
+                title="Clear conversation"
+                aria-label="Clear conversation"
+                className="flex shrink-0 items-center gap-1.5 rounded-lg border border-border/60 bg-card/50 px-2.5 py-2 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+              >
+                <RotateCcw className="size-3.5" />
+                {isPage && <span className="hidden sm:inline">Clear</span>}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Ingest panel — shown when toggled */}
         {showIngest && (
-          <RepoIngest
-            onClose={() => setShowIngest(false)}
-            onSuccess={(newRepoName) => {
-              // Refresh collections list and auto-select the newly indexed repo
-              fetchCollections().then(() => {
-                setSelectedRepo(newRepoName);
-                setShowIngest(false);
-              });
-            }}
-          />
+          <div className={cn(isPage ? "px-4 sm:px-6 pb-3" : "", containerWidthClass)}>
+            <div className={cn(isPage && "overflow-hidden rounded-xl border border-border")}>
+              <RepoIngest
+                onClose={() => setShowIngest(false)}
+                onSuccess={(newRepoName) => {
+                  // Refresh collections list and auto-select the newly indexed repo
+                  fetchCollections().then(() => {
+                    setSelectedRepo(newRepoName);
+                    setShowIngest(false);
+                  });
+                }}
+              />
+            </div>
+          </div>
         )}
       </div>
 
-      {/* ── Messages ───────────────────────────────────────────────────── */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 scrollbar-thin">
-        {messages.length === 0 ? (
-          <RepoChatEmptyState
-            hasRepo={!!selectedRepo}
-            onSelect={(q) => {
-              // Directly submit the suggested question
-              sendMessage(q);
-            }}
-          />
-        ) : (
-          messages.map((msg) => <RepoChatBubble key={msg.id} msg={msg} />)
-        )}
-        {isStreaming && (
-          <div className="flex items-center gap-2 px-1">
-            <Loader2 className="size-3.5 animate-spin text-primary" />
-            <span className="text-[11px] text-muted-foreground animate-pulse">
-              Searching codebase and generating answer…
-            </span>
-          </div>
-        )}
-        <div ref={chatEndRef} />
+      {/* ── Messages / Collection States ───────────────────────────────── */}
+      <div className="flex-1 overflow-y-auto scrollbar-thin">
+        <div
+          className={cn(
+            "flex min-h-full flex-col space-y-4 py-4",
+            isPage ? "px-4 sm:px-6" : "px-4",
+            containerWidthClass
+          )}
+        >
+          {collectionsError && collections.length > 0 && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs"
+            >
+              <div className="flex items-center gap-2 text-destructive">
+                <AlertCircle className="size-4 shrink-0" />
+                <span>{collectionsError}</span>
+              </div>
+              <Button type="button" size="sm" variant="outline" onClick={fetchCollections}>
+                Retry
+              </Button>
+            </div>
+          )}
+
+          {messages.length === 0 ? (
+            collectionsLoading && collections.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 py-12 text-center">
+                <Loader2 className="size-7 animate-spin text-primary" />
+                <p className="text-sm font-medium text-foreground">Loading repositories…</p>
+                <p className="text-xs text-muted-foreground">
+                  Fetching your indexed repositories.
+                </p>
+              </div>
+            ) : collectionsError && collections.length === 0 ? (
+              <div
+                role="alert"
+                className="flex flex-1 flex-col items-center justify-center gap-3 py-12 text-center"
+              >
+                <div className="grid size-12 place-items-center rounded-xl bg-destructive/10 ring-1 ring-destructive/25">
+                  <AlertCircle className="size-6 text-destructive" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold text-foreground">
+                    Unable to load repositories
+                  </h3>
+                  <p className="max-w-md text-xs text-muted-foreground">{collectionsError}</p>
+                </div>
+                <Button type="button" size="sm" variant="outline" onClick={fetchCollections}>
+                  <RefreshCw className="mr-1.5 size-3.5" />
+                  Retry
+                </Button>
+              </div>
+            ) : collections.length === 0 ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-4 py-12 text-center">
+                <div className="grid size-14 place-items-center rounded-2xl bg-muted/40 ring-1 ring-border">
+                  <Database className="size-6 text-muted-foreground" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-semibold text-foreground">
+                    No repositories indexed yet
+                  </h3>
+                  <p className="max-w-sm text-xs sm:text-sm text-muted-foreground">
+                    Index a GitHub repository to start asking questions about its codebase.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setShowIngest(true)}
+                    className="gap-1.5"
+                  >
+                    <Plus className="size-3.5" />
+                    Index Repository
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={fetchCollections}
+                    className="gap-1.5"
+                  >
+                    <RefreshCw className="size-3.5" />
+                    Refresh
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1">
+                <RepoChatEmptyState
+                  hasRepo={!!selectedRepo}
+                  layout={layout}
+                  onSelect={(q) => {
+                    submitQuery(q, false);
+                  }}
+                />
+              </div>
+            )
+          ) : (
+            messages.map((msg) => <RepoChatBubble key={msg.id} msg={msg} />)
+          )}
+
+          {isStreaming && (
+            <div className="flex items-center gap-2 px-1">
+              <Loader2 className="size-3.5 animate-spin text-primary" />
+              <span className="text-[11px] text-muted-foreground animate-pulse">
+                Searching codebase and generating answer…
+              </span>
+            </div>
+          )}
+          <div ref={chatEndRef} />
+        </div>
       </div>
 
       {/* ── Input area ─────────────────────────────────────────────────── */}
-      <div className="shrink-0 border-t border-border bg-card/10 p-3">
-        {/* Model picker row */}
-        <div className="mb-2 flex items-center justify-between px-1">
-          <InlineModelPicker value={model} onChange={setModel} />
-          <span className="text-[10px] text-muted-foreground/40 font-mono">
-            {selectedRepo || "no repo selected"}
-          </span>
-        </div>
-
-        {/* Input + send */}
-        <form onSubmit={handleSubmit} className="flex items-end gap-2">
-          <div
-            className={cn(
-              "flex flex-1 items-end rounded-xl border bg-card/60 px-3 py-2 transition-colors",
-              selectedRepo && !isStreaming
-                ? "border-border/60 hover:border-border focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20"
-                : "border-border/30 opacity-60"
-            )}
-          >
-            <textarea
-              ref={textareaRef}
-              id="repo-chat-input"
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={
-                !selectedRepo
-                  ? "Select a repository to begin…"
-                  : "Ask anything about the codebase… (Enter to send)"
-              }
-              disabled={!selectedRepo || isStreaming}
-              rows={1}
-              className="flex-1 resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground/40 focus:outline-none disabled:cursor-not-allowed"
-              style={{ maxHeight: "120px" }}
-            />
+      <div className="shrink-0 border-t border-border bg-card/10 py-3">
+        <div className={cn(isPage ? "px-4 sm:px-6" : "px-3", containerWidthClass)}>
+          {apiKeyWarning && <ApiKeyWarning message={apiKeyWarning} className="mb-2" />}
+          {/* Model picker row */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
+            <InlineModelPicker value={model} onChange={setModel} keyStatus={keyStatus} />
+            <span className="text-[10px] text-muted-foreground/60 font-mono truncate max-w-full">
+              {selectedRepo || "no repo selected"}
+            </span>
           </div>
 
-          {isStreaming ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={stopStream}
-              className="shrink-0 gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10"
+          {/* Input + send */}
+          <form onSubmit={handleSubmit} className="flex items-end gap-2">
+            <div
+              className={cn(
+                "flex flex-1 items-end rounded-xl border bg-card/60 px-3 py-2 transition-colors",
+                selectedRepo && !isStreaming
+                  ? "border-border/60 hover:border-border focus-within:border-primary/50 focus-within:ring-1 focus-within:ring-primary/20"
+                  : "border-border/30 opacity-60"
+              )}
             >
-              <X className="size-4" />
-            </Button>
-          ) : (
-            <Button
-              type="submit"
-              size="sm"
-              disabled={!canSend}
-              id="repo-send-btn"
-              className="shrink-0 gap-1.5 bg-primary text-primary-foreground shadow-lg shadow-primary/20 hover:bg-primary/90"
-            >
-              <Send className="size-4" />
-            </Button>
-          )}
-        </form>
-        <p className="mt-1.5 text-center text-[10px] text-muted-foreground/40">
-          Shift+Enter for newline · Enter to send
-        </p>
+              <textarea
+                ref={textareaRef}
+                id="repo-chat-input"
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={
+                  !selectedRepo
+                    ? "Select a repository to begin…"
+                    : "Ask anything about the codebase… (Enter to send)"
+                }
+                disabled={!selectedRepo || isStreaming}
+                rows={1}
+                className="flex-1 resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground/40 focus:outline-none disabled:cursor-not-allowed"
+                style={{ maxHeight: "120px" }}
+              />
+            </div>
+
+            {isStreaming ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={stopStream}
+                aria-label="Stop response"
+                className="shrink-0 gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10"
+              >
+                <X className="size-4" />
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!canSend}
+                id="repo-send-btn"
+                aria-label="Send message"
+                className="shrink-0 gap-1.5 bg-primary text-primary-foreground shadow-lg shadow-primary/20 hover:bg-primary/90"
+              >
+                <Send className="size-4" />
+              </Button>
+            )}
+          </form>
+          <p className="mt-1.5 text-center text-[10px] text-muted-foreground/50">
+            Shift+Enter for newline · Enter to send
+          </p>
+        </div>
       </div>
     </div>
   );

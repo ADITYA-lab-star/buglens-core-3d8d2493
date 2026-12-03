@@ -18,14 +18,18 @@ import {
   Lightbulb,
   X,
   FileCode,
-  LibraryBig,
   MessageSquare,
 } from "lucide-react";
+import type { Compartment, Extension } from "@codemirror/state";
 import { AppShell } from "@/components/app-shell";
 import { AuthGuard } from "@/components/AuthGuard";
+import { ApiKeyWarning } from "@/components/ApiKeyWarning";
+import { useTheme } from "@/components/theme-provider";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { RepoChatPanel } from "@/components/RepoChat";
+import { apiUrl, BACKEND_URL } from "@/lib/api";
+import { AI_MODELS, getModelOption, parseApiKeyError } from "@/lib/models";
+import { isProviderReady, useApiKeyStatus, type ApiKeyStatusState } from "@/hooks/useApiKeyStatus";
 import { getIdToken } from "@/context/AuthContext";
 import { ImportPR } from "@/components/ImportPR";
 
@@ -75,14 +79,6 @@ const LANGUAGES: Language[] = [
   { id: "csharp", label: "C#", ext: "cs" },
 ];
 
-const MODELS = [
-  { id: "openai", label: "GPT-4o", badge: "OpenAI" },
-  { id: "claude", label: "Claude 3.5", badge: "Anthropic" },
-  { id: "gemini", label: "Gemini 2.5", badge: "Google" },
-];
-
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL ?? "https://buglens-core-3d8d2493.onrender.com";
-
 // ─── CodeEditor ───────────────────────────────────────────────────────────────
 function CodeEditor({
   value,
@@ -93,9 +89,17 @@ function CodeEditor({
   onChange: (v: string) => void;
   language: string;
 }) {
+  const { theme } = useTheme();
   const editorRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<unknown>(null);
+  const themeCompartmentRef = useRef<Compartment | null>(null);
+  const buildThemeRef = useRef<((activeTheme: "light" | "dark") => Extension[]) | null>(null);
+  const themeRef = useRef<"light" | "dark">(theme);
+  const onChangeRef = useRef(onChange);
   const [editorReady, setEditorReady] = useState(false);
+
+  themeRef.current = theme;
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     let destroyed = false;
@@ -104,14 +108,134 @@ function CodeEditor({
       try {
         const { EditorView, keymap, lineNumbers, highlightActiveLine, drawSelection } =
           await import("@codemirror/view");
-        const { EditorState } = await import("@codemirror/state");
+        const { EditorState, Compartment } = await import("@codemirror/state");
         const { defaultKeymap, historyKeymap, history } = await import(
           "@codemirror/commands"
         );
         const { oneDark } = await import("@codemirror/theme-one-dark");
-        const { syntaxHighlighting, defaultHighlightStyle, bracketMatching } = await import(
+        const { HighlightStyle, syntaxHighlighting, bracketMatching } = await import(
           "@codemirror/language"
         );
+        const { tags } = await import("@lezer/highlight");
+
+        const lightBaseTheme = EditorView.theme(
+          {
+            "&": {
+              height: "100%",
+              fontSize: "13px",
+              color: "#111827",
+              backgroundColor: "#ffffff",
+            },
+            ".cm-scroller": {
+              overflow: "auto",
+              fontFamily: "var(--font-mono)",
+              scrollbarWidth: "thin",
+              scrollbarColor: "#94a3b8 transparent",
+            },
+            ".cm-scroller::-webkit-scrollbar": { width: "6px", height: "6px" },
+            ".cm-scroller::-webkit-scrollbar-track": { background: "transparent" },
+            ".cm-scroller::-webkit-scrollbar-thumb": {
+              backgroundColor: "#94a3b8",
+              borderRadius: "9999px",
+            },
+            ".cm-scroller::-webkit-scrollbar-thumb:hover": { backgroundColor: "#64748b" },
+            ".cm-content": { paddingBottom: "80px", caretColor: "#6d28d9" },
+            ".cm-focused": { outline: "none" },
+            ".cm-cursor, .cm-dropCursor": {
+              borderLeftColor: "#6d28d9",
+              borderLeftWidth: "2px",
+            },
+            "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+              { backgroundColor: "#ddd6fe" },
+            ".cm-activeLine": { backgroundColor: "#f1f5f9" },
+            ".cm-gutters": {
+              backgroundColor: "#f8fafc",
+              color: "#475569",
+              borderRight: "1px solid #e2e8f0",
+            },
+            ".cm-activeLineGutter": {
+              backgroundColor: "#e2e8f0",
+              color: "#0f172a",
+            },
+            ".cm-placeholder": { color: "#475569" },
+            "&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket": {
+              backgroundColor: "#ddd6fe",
+              outline: "1px solid #7c3aed",
+            },
+          },
+          { dark: false }
+        );
+
+        const lightHighlightStyle = HighlightStyle.define([
+          { tag: [tags.keyword, tags.operatorKeyword], color: "#7c3aed" },
+          { tag: [tags.string, tags.special(tags.string)], color: "#047857" },
+          { tag: [tags.number, tags.bool, tags.atom, tags.self], color: "#b45309" },
+          {
+            tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.labelName],
+            color: "#1d4ed8",
+          },
+          {
+            tag: [tags.typeName, tags.className, tags.namespace, tags.definition(tags.typeName)],
+            color: "#0369a1",
+          },
+          { tag: [tags.propertyName, tags.attributeName, tags.deleted], color: "#be123c" },
+          { tag: [tags.variableName, tags.definition(tags.variableName)], color: "#111827" },
+          { tag: [tags.comment, tags.meta], color: "#475569", fontStyle: "italic" },
+          { tag: [tags.operator, tags.punctuation, tags.separator], color: "#334155" },
+          { tag: tags.strong, fontWeight: "bold" },
+          { tag: tags.emphasis, fontStyle: "italic" },
+        ]);
+
+        const darkBaseTheme = EditorView.theme(
+          {
+            "&": {
+              height: "100%",
+              fontSize: "13px",
+              color: "#e2e8f0",
+              backgroundColor: "#1a1b26",
+            },
+            ".cm-scroller": {
+              overflow: "auto",
+              fontFamily: "var(--font-mono)",
+              scrollbarWidth: "thin",
+              scrollbarColor: "#475569 transparent",
+            },
+            ".cm-scroller::-webkit-scrollbar": { width: "6px", height: "6px" },
+            ".cm-scroller::-webkit-scrollbar-track": { background: "transparent" },
+            ".cm-scroller::-webkit-scrollbar-thumb": {
+              backgroundColor: "#475569",
+              borderRadius: "9999px",
+            },
+            ".cm-scroller::-webkit-scrollbar-thumb:hover": { backgroundColor: "#64748b" },
+            ".cm-content": { paddingBottom: "80px", caretColor: "#a78bfa" },
+            ".cm-focused": { outline: "none" },
+            ".cm-cursor, .cm-dropCursor": {
+              borderLeftColor: "#a78bfa",
+              borderLeftWidth: "2px",
+            },
+            ".cm-activeLine": { backgroundColor: "#24283b" },
+            ".cm-gutters": {
+              backgroundColor: "#1a1b26",
+              color: "#94a3b8",
+              borderRight: "1px solid rgba(255, 255, 255, 0.06)",
+            },
+            ".cm-activeLineGutter": {
+              backgroundColor: "#292e42",
+              color: "#f8fafc",
+            },
+            ".cm-placeholder": { color: "#94a3b8" },
+          },
+          { dark: true }
+        );
+
+        const buildThemeExtension = (activeTheme: "light" | "dark"): Extension[] =>
+          activeTheme === "light"
+            ? [lightBaseTheme, syntaxHighlighting(lightHighlightStyle)]
+            : [oneDark, darkBaseTheme];
+
+        const themeCompartment = new Compartment();
+        themeCompartmentRef.current = themeCompartment;
+        buildThemeRef.current = buildThemeExtension;
 
         // Lazy-load the right language extension
         let langExt = null;
@@ -142,29 +266,18 @@ function CodeEditor({
         if (destroyed || !editorRef.current) return;
 
         const extensions = [
-          oneDark,
+          themeCompartment.of(buildThemeExtension(themeRef.current)),
           lineNumbers(),
           highlightActiveLine(),
           drawSelection(),
           history(),
           bracketMatching(),
-          syntaxHighlighting(defaultHighlightStyle),
           keymap.of([...defaultKeymap, ...historyKeymap]),
           EditorView.lineWrapping,
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              onChange(update.state.doc.toString());
+              onChangeRef.current(update.state.doc.toString());
             }
-          }),
-          EditorView.theme({
-            "&": {
-              height: "100%",
-              fontSize: "13px",
-              backgroundColor: "transparent",
-            },
-            ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)" },
-            ".cm-content": { paddingBottom: "80px" },
-            ".cm-focused": { outline: "none" },
           }),
         ];
 
@@ -188,9 +301,20 @@ function CodeEditor({
         (viewRef.current as { destroy(): void }).destroy();
         viewRef.current = null;
       }
+      themeCompartmentRef.current = null;
+      buildThemeRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [language]);
+
+  // Reconfigure CodeMirror theme immediately without recreating EditorView (preserves code, cursor & undo history)
+  useEffect(() => {
+    if (!viewRef.current || !themeCompartmentRef.current || !buildThemeRef.current) return;
+    const view = viewRef.current as { dispatch: (t: unknown) => void };
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(buildThemeRef.current(theme)),
+    });
+  }, [theme]);
 
   // Sync external value changes into the editor (e.g. file upload)
   useEffect(() => {
@@ -212,7 +336,13 @@ function CodeEditor({
     return (
       <textarea
         id="code-editor-textarea"
-        className="h-full w-full resize-none bg-transparent p-4 font-mono text-sm text-foreground placeholder:text-muted-foreground/40 focus:outline-none"
+        data-editor-theme={theme}
+        className={cn(
+          "h-full w-full resize-none p-4 font-mono text-sm focus:outline-none scrollbar-thin",
+          theme === "dark"
+            ? "bg-[#1a1b26] text-slate-100 placeholder:text-slate-400 caret-violet-400 selection:bg-slate-700"
+            : "bg-card text-foreground placeholder:text-slate-600 caret-violet-700 selection:bg-violet-200",
+        )}
         placeholder={`// Paste your code here…\nfunction hello() {\n  return "world";\n}`}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -224,42 +354,87 @@ function CodeEditor({
     );
   }
 
-  return <div ref={editorRef} className="h-full w-full overflow-hidden" />;
+  return (
+    <div
+      ref={editorRef}
+      data-editor-theme={theme}
+      className="h-full w-full overflow-hidden"
+    />
+  );
 }
 
 // ─── Markdown-ish renderer ───────────────────────────────────────────────────
-// Lightweight renderer — no heavy deps, handles **bold**, `code`, ## headings,
+// Lightweight renderer — handles **bold**, `code`, fenced ``` blocks, ## headings,
 // bullet points, and horizontal rules that AI typically emits.
 function MarkdownMessage({ content }: { content: string }) {
   const lines = content.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let inCodeBlock = false;
+  let codeLines: string[] = [];
 
-  return (
-    <div className="workspace-markdown space-y-1.5 text-sm leading-relaxed">
-      {lines.map((line, i) => {
-        if (/^#{1,3}\s/.test(line)) {
-          const text = line.replace(/^#+\s/, "");
-          return (
-            <p key={i} className="font-semibold text-foreground mt-3 mb-1">
-              {renderInline(text)}
-            </p>
-          );
-        }
-        if (/^[-*]\s/.test(line)) {
-          return (
-            <div key={i} className="flex gap-2">
-              <span className="mt-0.5 shrink-0 text-primary">•</span>
-              <span>{renderInline(line.replace(/^[-*]\s/, ""))}</span>
-            </div>
-          );
-        }
-        if (/^---+$/.test(line.trim())) {
-          return <hr key={i} className="border-border my-2" />;
-        }
-        if (line.trim() === "") return <div key={i} className="h-1" />;
-        return <p key={i}>{renderInline(line)}</p>;
-      })}
-    </div>
-  );
+  lines.forEach((line, i) => {
+    if (line.trim().startsWith("```")) {
+      if (!inCodeBlock) {
+        inCodeBlock = true;
+        codeLines = [];
+      } else {
+        inCodeBlock = false;
+        blocks.push(
+          <pre
+            key={`code-${i}`}
+            className="my-2 overflow-x-auto rounded-lg border border-border/60 bg-muted/60 p-3 font-mono text-xs text-foreground scrollbar-thin"
+          >
+            <code>{codeLines.join("\n")}</code>
+          </pre>
+        );
+      }
+      return;
+    }
+    if (inCodeBlock) {
+      codeLines.push(line);
+      return;
+    }
+    if (/^#{1,3}\s/.test(line)) {
+      const text = line.replace(/^#+\s/, "");
+      blocks.push(
+        <p key={i} className="font-semibold text-foreground mt-3 mb-1">
+          {renderInline(text)}
+        </p>
+      );
+      return;
+    }
+    if (/^[-*]\s/.test(line)) {
+      blocks.push(
+        <div key={i} className="flex gap-2">
+          <span className="mt-0.5 shrink-0 text-primary">•</span>
+          <span>{renderInline(line.replace(/^[-*]\s/, ""))}</span>
+        </div>
+      );
+      return;
+    }
+    if (/^---+$/.test(line.trim())) {
+      blocks.push(<hr key={i} className="border-border my-2" />);
+      return;
+    }
+    if (line.trim() === "") {
+      blocks.push(<div key={i} className="h-1" />);
+      return;
+    }
+    blocks.push(<p key={i}>{renderInline(line)}</p>);
+  });
+
+  if (inCodeBlock && codeLines.length > 0) {
+    blocks.push(
+      <pre
+        key="code-unclosed"
+        className="my-2 overflow-x-auto rounded-lg border border-border/60 bg-muted/60 p-3 font-mono text-xs text-foreground scrollbar-thin"
+      >
+        <code>{codeLines.join("\n")}</code>
+      </pre>
+    );
+  }
+
+  return <div className="workspace-markdown space-y-1.5 text-sm leading-relaxed">{blocks}</div>;
 }
 
 function renderInline(text: string): React.ReactNode {
@@ -270,7 +445,7 @@ function renderInline(text: string): React.ReactNode {
       return (
         <code
           key={i}
-          className="mx-0.5 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[12px] text-primary"
+          className="mx-0.5 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[12px] text-accent-foreground dark:bg-muted/60 dark:text-primary"
         >
           {part.slice(1, -1)}
         </code>
@@ -405,13 +580,16 @@ function LanguageSelector({
 function ModelSelector({
   value,
   onChange,
+  keyStatus,
 }: {
   value: string;
   onChange: (v: string) => void;
+  keyStatus: ApiKeyStatusState;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  const current = MODELS.find((m) => m.id === value) ?? MODELS[0];
+  const current = getModelOption(value);
+  const currentMissing = !isProviderReady(keyStatus, current.provider);
 
   useEffect(() => {
     function handleClick(e: MouseEvent) {
@@ -425,36 +603,58 @@ function ModelSelector({
     <div ref={ref} className="relative">
       <button
         id="model-selector-btn"
+        type="button"
         onClick={() => setOpen((p) => !p)}
-        className="flex items-center gap-1.5 rounded-md border border-border/60 bg-card/50 px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+        className={cn(
+          "flex items-center gap-1.5 rounded-md border bg-card/50 px-2.5 py-1.5 text-xs font-medium transition-colors hover:bg-card hover:text-foreground",
+          currentMissing
+            ? "border-amber-500/40 text-amber-700 dark:text-amber-300"
+            : "border-border/60 text-muted-foreground",
+        )}
       >
         <Sparkles className="size-3.5 text-primary/70" />
         {current.label}
         <span className="rounded bg-primary/10 px-1 py-0.5 text-[9px] font-mono text-primary">
           {current.badge}
         </span>
+        {currentMissing && (
+          <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium text-amber-700 dark:text-amber-300">
+            No key
+          </span>
+        )}
         <ChevronDown className={cn("size-3 transition-transform", open && "rotate-180")} />
       </button>
       {open && (
-        <div className="absolute right-0 top-full z-20 mt-1 w-44 rounded-lg border border-border bg-popover/95 py-1 shadow-xl backdrop-blur-sm">
-          {MODELS.map((model) => (
-            <button
-              key={model.id}
-              onClick={() => {
-                onChange(model.id);
-                setOpen(false);
-              }}
-              className={cn(
-                "flex w-full items-center justify-between px-3 py-1.5 text-left text-xs transition-colors hover:bg-accent/50",
-                model.id === value ? "text-primary font-medium" : "text-muted-foreground"
-              )}
-            >
-              {model.label}
-              <span className="rounded bg-muted/60 px-1 py-0.5 text-[9px] font-mono text-muted-foreground">
-                {model.badge}
-              </span>
-            </button>
-          ))}
+        <div className="absolute left-0 bottom-full z-20 mb-1 w-56 rounded-lg border border-border bg-popover/95 py-1 shadow-xl backdrop-blur-sm">
+          {AI_MODELS.map((model) => {
+            const missing = !isProviderReady(keyStatus, model.provider);
+            return (
+              <button
+                key={model.id}
+                type="button"
+                onClick={() => {
+                  onChange(model.id);
+                  setOpen(false);
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors hover:bg-accent/50",
+                  model.id === value ? "text-primary font-medium" : "text-muted-foreground"
+                )}
+              >
+                <span className="flex items-center gap-1.5">
+                  <span>{model.label}</span>
+                  {missing && (
+                    <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium text-amber-700 dark:text-amber-300">
+                      Key missing
+                    </span>
+                  )}
+                </span>
+                <span className="rounded bg-muted/60 px-1 py-0.5 text-[9px] font-mono text-muted-foreground">
+                  {model.badge}
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
     </div>
@@ -545,7 +745,8 @@ function EmptyChatState() {
 }
 
 // ─── Main WorkspacePage ───────────────────────────────────────────────────────
-function WorkspacePage() {
+export function WorkspacePage() {
+  const { theme } = useTheme();
   const [code, setCode] = useState(() => localStorage.getItem("workspace_code") || "");
   const [language, setLanguage] = useState(() => localStorage.getItem("workspace_lang") || "javascript");
   const [model, setModel] = useState(() => localStorage.getItem("workspace_model") || "gemini");
@@ -560,16 +761,21 @@ function WorkspacePage() {
   });
   const [isReviewing, setIsReviewing] = useState(false);
   const [severity, setSeverity] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<0 | 1>(() => {
-    return Number(localStorage.getItem("workspace_tab")) === 1 ? 1 : 0;
-  });
+  const [apiKeyWarning, setApiKeyWarning] = useState<string | null>(null);
+  const keyStatus = useApiKeyStatus();
+
+  useEffect(() => {
+    const selected = getModelOption(model);
+    if (isProviderReady(keyStatus, selected.provider)) {
+      setApiKeyWarning(null);
+    }
+  }, [model, keyStatus]);
 
   // Persist state
   useEffect(() => localStorage.setItem("workspace_code", code), [code]);
   useEffect(() => localStorage.setItem("workspace_lang", language), [language]);
   useEffect(() => localStorage.setItem("workspace_model", model), [model]);
   useEffect(() => localStorage.setItem("workspace_messages", JSON.stringify(messages)), [messages]);
-  useEffect(() => localStorage.setItem("workspace_tab", String(activeTab)), [activeTab]);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -707,6 +913,16 @@ function WorkspacePage() {
   const handleRunReview = useCallback(async () => {
     if (!code.trim() || isReviewing) return;
 
+    const selected = getModelOption(model);
+    if (!isProviderReady(keyStatus, selected.provider)) {
+      setApiKeyWarning(
+        `Missing ${selected.providerName} API key. Add your ${selected.providerName} API key in Settings before using ${selected.label}.`,
+      );
+      return;
+    }
+
+    setApiKeyWarning(null);
+
     // Cancel any in-flight request
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -734,11 +950,11 @@ function WorkspacePage() {
 
     try {
       const token = await getIdToken();
-      const res = await fetch(`${BACKEND_URL}/api/v1/analyze/snippet`, {
+      const res = await fetch(apiUrl("/analyze/snippet"), {
         method: "POST",
-        headers: { 
+        headers: {
           "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           code,
@@ -749,7 +965,17 @@ function WorkspacePage() {
       });
 
       if (!res.ok) {
-        throw new Error(`Server responded ${res.status}`);
+        const errorBody = await res.json().catch(() => null);
+        const keyErr = parseApiKeyError(errorBody);
+        if (keyErr) {
+          setApiKeyWarning(keyErr.message);
+          if (keyErr.code === "MISSING_API_KEY") {
+            void keyStatus.refresh();
+          }
+          setMessages((prev) => prev.slice(0, -2));
+          return;
+        }
+        throw new Error(errorBody?.detail ?? errorBody?.message ?? `Server responded ${res.status}`);
       }
 
       const reader = res.body?.getReader();
@@ -757,6 +983,7 @@ function WorkspacePage() {
       if (!reader) throw new Error("No response body");
 
       let buffer = "";
+      let currentEvent = "message";
 
       while (true) {
         const { done, value } = await reader.read();
@@ -767,21 +994,56 @@ function WorkspacePage() {
         buffer = lines.pop() ?? "";
 
         for (const line of lines) {
-          if (line.startsWith("event: done")) {
-            // Stream complete — mark message as done
-            setMessages((prev) => {
-              const updated = [...prev];
-              const last = updated[updated.length - 1];
-              if (last?.role === "assistant") {
-                updated[updated.length - 1] = { ...last, isStreaming: false };
-              }
-              return updated;
-            });
-          } else if (line.startsWith("event: error")) {
-            // Will be caught by next data line
+          if (line.trim() === "") {
+            currentEvent = "message";
+          } else if (line.startsWith("event: ")) {
+            currentEvent = line.slice(7).trim();
+            if (currentEvent === "done") {
+              setMessages((prev) => {
+                const updated = [...prev];
+                const last = updated[updated.length - 1];
+                if (last?.role === "assistant") {
+                  updated[updated.length - 1] = { ...last, isStreaming: false };
+                }
+                return updated;
+              });
+            }
           } else if (line.startsWith("data: ")) {
             const raw = line.slice(6);
             if (!raw.trim()) continue;
+
+            if (currentEvent === "error") {
+              const keyErr = parseApiKeyError(raw);
+              if (keyErr) {
+                setApiKeyWarning(keyErr.message);
+                if (keyErr.code === "MISSING_API_KEY") {
+                  void keyStatus.refresh();
+                }
+                setMessages((prev) => {
+                  const last = prev[prev.length - 1];
+                  if (last?.role === "assistant" && !last.content) {
+                    return prev.slice(0, -2);
+                  }
+                  return prev.map((m, idx) =>
+                    idx === prev.length - 1 ? { ...m, isStreaming: false } : m
+                  );
+                });
+              } else {
+                setMessages((prev) => {
+                  const updated = [...prev];
+                  const last = updated[updated.length - 1];
+                  if (last?.role === "assistant") {
+                    updated[updated.length - 1] = {
+                      ...last,
+                      content: `⚠️ **Review failed:** ${raw}`,
+                      isStreaming: false,
+                    };
+                  }
+                  return updated;
+                });
+              }
+              continue;
+            }
 
             // Unescape the newlines we escaped server-side
             const token = raw.replace(/\\n/g, "\n").replace(/\\\\/g, "\\");
@@ -821,7 +1083,7 @@ function WorkspacePage() {
     } finally {
       setIsReviewing(false);
     }
-  }, [code, language, model, isReviewing]);
+  }, [code, language, model, isReviewing, keyStatus]);
 
   const handleStopStream = () => {
     abortRef.current?.abort();
@@ -890,13 +1152,30 @@ function WorkspacePage() {
           </div>
 
           {/* CodeMirror editor area */}
-          <div className="relative flex-1 overflow-hidden bg-[#1a1b26]">
+          <div
+            data-testid="workspace-editor-container"
+            data-editor-theme={theme}
+            className={cn(
+              "relative flex-1 overflow-hidden",
+              theme === "dark" ? "bg-[#1a1b26]" : "bg-card",
+            )}
+          >
             <CodeEditor value={code} onChange={setCode} language={language} />
             {!code && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
                 <div className="flex flex-col items-center gap-3 text-center">
-                  <Code2 className="size-10 text-muted-foreground/20" />
-                  <p className="text-sm text-muted-foreground/40">
+                  <Code2
+                    className={cn(
+                      "size-10",
+                      theme === "dark" ? "text-slate-400/50" : "text-slate-500/70",
+                    )}
+                  />
+                  <p
+                    className={cn(
+                      "text-sm",
+                      theme === "dark" ? "text-slate-300" : "text-slate-600",
+                    )}
+                  >
                     Paste code or upload a file to begin
                   </p>
                 </div>
@@ -905,10 +1184,11 @@ function WorkspacePage() {
           </div>
 
           {/* Editor footer — Run Review CTA */}
-          <div className="shrink-0 border-t border-border bg-card/20 px-4 py-3">
+          <div className="shrink-0 border-t border-border bg-card/20 px-4 py-3 space-y-2">
+            {apiKeyWarning && <ApiKeyWarning message={apiKeyWarning} />}
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <ModelSelector value={model} onChange={setModel} />
+                <ModelSelector value={model} onChange={setModel} keyStatus={keyStatus} />
                 {severity && <SeverityBadge level={severity} />}
                 <span className="text-[11px] text-muted-foreground/50 font-mono">
                   {code.split("\n").length} lines · {code.length} chars
@@ -942,73 +1222,46 @@ function WorkspacePage() {
           </div>
         </div>
 
-        {/* ── RIGHT PANE: Tabbed AI Panel ────────────────────────────── */}
+        {/* ── RIGHT PANE: Code Review AI Panel ───────────────────────── */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Tab bar */}
-          <div className="flex shrink-0 items-center gap-0 border-b border-border bg-card/30 px-2">
-            <button
-              id="tab-code-review"
-              onClick={() => setActiveTab(0)}
-              className={cn(
-                "flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors",
-                activeTab === 0
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground hover:border-border"
-              )}
-            >
-              <MessageSquare className="size-3.5" />
-              Code Review
-            </button>
-            <button
-              id="tab-repo-qa"
-              onClick={() => setActiveTab(1)}
-              className={cn(
-                "flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-xs font-medium transition-colors",
-                activeTab === 1
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground hover:border-border"
-              )}
-            >
-              <LibraryBig className="size-3.5" />
-              Repository Q&amp;A
-              <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-primary">
-                RAG
+          {/* Panel header */}
+          <div className="flex shrink-0 items-center justify-between border-b border-border bg-card/30 px-4 py-2">
+            <div className="flex items-center gap-2">
+              <MessageSquare className="size-4 text-primary/70" />
+              <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                Code Review
               </span>
-            </button>
+            </div>
 
-            {/* Spacer + live status indicator (Tab 0 only) */}
-            <div className="ml-auto flex items-center gap-2 pr-3">
-              {activeTab === 0 && (
-                <>
-                  <div className="relative">
-                    <div className="grid size-5 place-items-center rounded-full bg-primary/15 ring-1 ring-primary/25">
-                      <Bot className="size-3 text-primary" />
-                    </div>
-                    {isReviewing && (
-                      <div className="absolute -bottom-0.5 -right-0.5 size-2 rounded-full bg-green-400 ring-1 ring-card animate-pulse" />
-                    )}
-                  </div>
-                  <span className="text-[10px] text-muted-foreground">
-                    {isReviewing ? "Reviewing…" : "AI Ready"}
-                  </span>
-                  {messages.length > 0 && (
-                    <button
-                      id="clear-chat-btn"
-                      onClick={() => { setMessages([]); setSeverity(null); }}
-                      title="Clear chat"
-                      className="flex items-center gap-1 rounded-md border border-border/60 bg-card/50 px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
-                    >
-                      <RotateCcw className="size-3" />
-                      Clear
-                    </button>
-                  )}
-                </>
+            {/* Live status indicator */}
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <div className="grid size-5 place-items-center rounded-full bg-primary/15 ring-1 ring-primary/25">
+                  <Bot className="size-3 text-primary" />
+                </div>
+                {isReviewing && (
+                  <div className="absolute -bottom-0.5 -right-0.5 size-2 rounded-full bg-green-400 ring-1 ring-card animate-pulse" />
+                )}
+              </div>
+              <span className="text-[10px] text-muted-foreground">
+                {isReviewing ? "Reviewing…" : "AI Ready"}
+              </span>
+              {messages.length > 0 && (
+                <button
+                  id="clear-chat-btn"
+                  onClick={() => { setMessages([]); setSeverity(null); }}
+                  title="Clear chat"
+                  className="flex items-center gap-1 rounded-md border border-border/60 bg-card/50 px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+                >
+                  <RotateCcw className="size-3" />
+                  Clear
+                </button>
               )}
             </div>
           </div>
 
-          {/* Tab 0: Code Review chat */}
-          <div className={cn("flex-1 min-h-0 flex-col", activeTab === 0 ? "flex" : "hidden")}>
+          {/* Code Review chat */}
+          <div className="flex flex-1 min-h-0 flex-col">
             <div className="px-4 pt-4 shrink-0">
               <ImportPR
                 model={model}
@@ -1041,15 +1294,10 @@ function WorkspacePage() {
               <p className="text-center text-[11px] text-muted-foreground/50">
                 Review results stream in real-time via SSE ·{" "}
                 <span className="text-primary/50">
-                  {MODELS.find((m) => m.id === model)?.label}
+                  {getModelOption(model).label}
                 </span>
               </p>
             </div>
-          </div>
-
-          {/* Tab 1: Repository Q&A */}
-          <div className={cn("flex-1 min-h-0", activeTab === 1 ? "flex flex-col" : "hidden")}>
-            <RepoChatPanel isActive={activeTab === 1} />
           </div>
         </div>
       </div>

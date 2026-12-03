@@ -25,10 +25,11 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { ApiKeyWarning } from "@/components/ApiKeyWarning";
+import { apiUrl } from "@/lib/api";
+import { parseApiKeyError } from "@/lib/models";
+import { isProviderReady, useApiKeyStatus } from "@/hooks/useApiKeyStatus";
 import { getIdToken } from "@/context/AuthContext";
-
-const BACKEND_URL =
-  import.meta.env.VITE_BACKEND_URL ?? "https://buglens-core-3d8d2493.onrender.com";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -108,7 +109,15 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
   const [githubUrl, setGithubUrl] = useState("");
   const [repoName, setRepoName] = useState("");
   const [progress, setProgress] = useState<ProgressState>(initialProgress);
+  const [apiKeyWarning, setApiKeyWarning] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const keyStatus = useApiKeyStatus();
+
+  React.useEffect(() => {
+    if (isProviderReady(keyStatus, "gemini")) {
+      setApiKeyWarning(null);
+    }
+  }, [keyStatus]);
 
   const isRunning =
     progress.phase !== "idle" &&
@@ -118,6 +127,7 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
   const reset = useCallback(() => {
     abortRef.current?.abort();
     setProgress(initialProgress);
+    setApiKeyWarning(null);
     setGithubUrl("");
     setRepoName("");
   }, []);
@@ -125,6 +135,14 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
   const handleIngest = useCallback(async () => {
     if (!githubUrl.trim() || isRunning) return;
 
+    if (!isProviderReady(keyStatus, "gemini")) {
+      setApiKeyWarning(
+        "Missing Gemini API key. Repository ingestion requires a Gemini API key for embeddings.",
+      );
+      return;
+    }
+
+    setApiKeyWarning(null);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -133,7 +151,7 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
 
     try {
       const token = await getIdToken();
-      const res = await fetch(`${BACKEND_URL}/api/v1/chat/ingest-github`, {
+      const res = await fetch(apiUrl("/chat/ingest-github"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -148,6 +166,15 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
 
       if (!res.ok) {
         const text = await res.text().catch(() => `HTTP ${res.status}`);
+        const keyErr = parseApiKeyError(text);
+        if (keyErr) {
+          setApiKeyWarning(keyErr.message);
+          if (keyErr.code === "MISSING_API_KEY") {
+            void keyStatus.refresh();
+          }
+          setProgress(initialProgress);
+          return;
+        }
         setProgress((p) => ({
           ...p,
           phase: "error",
@@ -220,6 +247,15 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
               setProgress((prev) => (prev.phase === "error" ? prev : { ...prev, phase: "done" }));
             }
           } else if (eventType === "error") {
+            const keyErr = parseApiKeyError(dataLine);
+            if (keyErr) {
+              setApiKeyWarning(keyErr.message);
+              if (keyErr.code === "MISSING_API_KEY") {
+                void keyStatus.refresh();
+              }
+              setProgress(initialProgress);
+              return;
+            }
             let errMsg = dataLine;
             try { errMsg = JSON.parse(dataLine) as string; } catch { /* raw */ }
             setProgress((prev) => ({
@@ -239,7 +275,7 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
         errorMessage: msg,
       }));
     }
-  }, [githubUrl, repoName, isRunning, onSuccess]);
+  }, [githubUrl, repoName, isRunning, keyStatus, onSuccess]);
 
   const progressPct =
     progress.total > 0
@@ -323,7 +359,7 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
             <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2">
               <CheckCircle2 className="size-4 shrink-0 text-emerald-500" />
               <div>
-                <p className="text-xs font-medium text-emerald-400">Indexing complete</p>
+                <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Indexing complete</p>
                 <p className="text-[11px] text-muted-foreground">
                   {progress.filesIndexed} file{progress.filesIndexed !== 1 ? "s" : ""} →{" "}
                   {progress.chunksUpserted} chunk{progress.chunksUpserted !== 1 ? "s" : ""} stored
@@ -331,6 +367,9 @@ export function RepoIngest({ onSuccess, onClose }: RepoIngestProps) {
               </div>
             </div>
           )}
+
+          {/* API Key Warning */}
+          {apiKeyWarning && <ApiKeyWarning message={apiKeyWarning} />}
 
           {/* Error state */}
           {progress.phase === "error" && (

@@ -17,6 +17,7 @@ import {
   ExternalLink,
   BookOpen,
   Loader2,
+  Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,12 +29,39 @@ import {
   CardContent,
 } from "@/components/ui/card";
 import { toast } from "sonner";
+import { apiUrl, BACKEND_URL } from "@/lib/api";
+import { syncApiKeyStatusFromSettings } from "@/hooks/useApiKeyStatus";
 
-const BACKEND_URL = import.meta.env.VITE_BACKEND_URL ?? "https://buglens-core-3d8d2493.onrender.com";
+const MASK_PLACEHOLDER = "••••••••••••••••••••••••";
+
+interface SettingsPayload {
+  github_access_token?: string;
+  openai_api_key?: string;
+  gemini_api_key?: string;
+  anthropic_api_key?: string;
+}
+
+interface SettingsApiResponse {
+  webhook_secret?: string;
+  github_webhook_secret?: string;
+  github_access_token?: string;
+  openai_api_key?: string;
+  gemini_api_key?: string;
+  anthropic_api_key?: string;
+  openai_configured?: boolean;
+  gemini_configured?: boolean;
+  anthropic_configured?: boolean;
+}
 
 export function Settings() {
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<"general" | "github">("github");
+  const [activeTab, setActiveTab] = useState<"general" | "github">(() => {
+    if (typeof window !== "undefined") {
+      const tab = new URLSearchParams(window.location.search).get("tab");
+      if (tab === "general") return "general";
+    }
+    return "github";
+  });
   const [showSecret, setShowSecret] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
@@ -45,10 +73,27 @@ export function Settings() {
 
   const [openaiKey, setOpenaiKey] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
+  const [anthropicKey, setAnthropicKey] = useState("");
+  const [openaiConfigured, setOpenaiConfigured] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [anthropicConfigured, setAnthropicConfigured] = useState(false);
   const [showOpenai, setShowOpenai] = useState(false);
   const [showGemini, setShowGemini] = useState(false);
+  const [showAnthropic, setShowAnthropic] = useState(false);
 
   const [isLoading, setIsLoading] = useState(true);
+
+  const applySettingsResponse = (data: SettingsApiResponse) => {
+    setWebhookSecret(data.github_webhook_secret || data.webhook_secret || "");
+    setGithubToken(data.github_access_token || "");
+    setOpenaiKey(data.openai_api_key || "");
+    setGeminiKey(data.gemini_api_key || "");
+    setAnthropicKey(data.anthropic_api_key || "");
+    setOpenaiConfigured(data.openai_configured ?? Boolean(data.openai_api_key));
+    setGeminiConfigured(data.gemini_configured ?? Boolean(data.gemini_api_key));
+    setAnthropicConfigured(data.anthropic_configured ?? Boolean(data.anthropic_api_key));
+    syncApiKeyStatusFromSettings(data, user?.uid ?? null);
+  };
 
   // Fetch settings from API
   React.useEffect(() => {
@@ -58,18 +103,15 @@ export function Settings() {
       setIsLoading(true);
       try {
         const token = await getIdToken();
-        const res = await fetch(`${BACKEND_URL}/api/v1/settings`, {
+        const res = await fetch(apiUrl("/settings"), {
           headers: {
             "Content-Type": "application/json",
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
         });
         if (res.ok && active) {
-          const data = await res.json();
-          setWebhookSecret(data.github_webhook_secret || data.webhook_secret || "");
-          setGithubToken(data.github_access_token || "");
-          setOpenaiKey(data.openai_api_key || "");
-          setGeminiKey(data.gemini_api_key || "");
+          const data: SettingsApiResponse = await res.json();
+          applySettingsResponse(data);
         }
       } catch (err) {
         console.error("Failed to fetch settings:", err);
@@ -85,14 +127,10 @@ export function Settings() {
   }, [user]);
 
   // Save settings helper
-  const handleSaveSettings = async (keys: {
-    github_access_token?: string;
-    openai_api_key?: string;
-    gemini_api_key?: string;
-  }) => {
+  const handleSaveSettings = async (keys: SettingsPayload) => {
     try {
       const token = await getIdToken();
-      const res = await fetch(`${BACKEND_URL}/api/v1/settings`, {
+      const res = await fetch(apiUrl("/settings"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -101,11 +139,8 @@ export function Settings() {
         body: JSON.stringify(keys),
       });
       if (res.ok) {
-        const data = await res.json();
-        setWebhookSecret(data.github_webhook_secret || data.webhook_secret || "");
-        setGithubToken(data.github_access_token || "");
-        setOpenaiKey(data.openai_api_key || "");
-        setGeminiKey(data.gemini_api_key || "");
+        const data: SettingsApiResponse = await res.json();
+        applySettingsResponse(data);
         toast.success("Settings saved successfully!");
       } else {
         const errorData = await res.json();
@@ -118,10 +153,22 @@ export function Settings() {
   };
 
   const handleSaveGeneralKeys = () => {
-    handleSaveSettings({
-      openai_api_key: openaiKey,
-      gemini_api_key: geminiKey,
-    });
+    const payload: SettingsPayload = {};
+    const trimmedOpenai = openaiKey.trim();
+    const trimmedGemini = geminiKey.trim();
+    const trimmedAnthropic = anthropicKey.trim();
+
+    if (trimmedOpenai !== MASK_PLACEHOLDER && (trimmedOpenai !== "" || openaiConfigured)) {
+      payload.openai_api_key = trimmedOpenai;
+    }
+    if (trimmedGemini !== MASK_PLACEHOLDER && (trimmedGemini !== "" || geminiConfigured)) {
+      payload.gemini_api_key = trimmedGemini;
+    }
+    if (trimmedAnthropic !== MASK_PLACEHOLDER && (trimmedAnthropic !== "" || anthropicConfigured)) {
+      payload.anthropic_api_key = trimmedAnthropic;
+    }
+
+    handleSaveSettings(payload);
   };
 
   // Payload URL
@@ -521,46 +568,101 @@ export function Settings() {
                           <Key className="size-4 text-muted-foreground" />
                           Custom API Keys (Optional)
                         </h3>
-                        
-                        {/* OpenAI API Key */}
-                        <div className="space-y-2">
-                          <label className="text-xs font-medium text-muted-foreground">OpenAI API Key</label>
-                          <div className="relative">
-                            <Input
-                              type={showOpenai ? "text" : "password"}
-                              value={openaiKey}
-                              onChange={(e) => setOpenaiKey(e.target.value)}
-                              className="font-mono text-xs bg-muted/10 border-border/60 pr-10"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowOpenai(!showOpenai)}
-                              className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                            >
-                              {showOpenai ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                            </button>
-                          </div>
-                        </div>
 
-                        {/* Gemini API Key */}
-                        <div className="space-y-2">
-                          <label className="text-xs font-medium text-muted-foreground">Gemini API Key</label>
-                          <div className="relative">
-                            <Input
-                              type={showGemini ? "text" : "password"}
-                              value={geminiKey}
-                              onChange={(e) => setGeminiKey(e.target.value)}
-                              className="font-mono text-xs bg-muted/10 border-border/60 pr-10"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowGemini(!showGemini)}
-                              className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                            >
-                              {showGemini ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                            </button>
+                        {[
+                          {
+                            id: "openai-api-key",
+                            label: "OpenAI API Key",
+                            placeholder: "sk-...",
+                            value: openaiKey,
+                            onChange: setOpenaiKey,
+                            show: showOpenai,
+                            onToggleShow: () => setShowOpenai((v) => !v),
+                            configured: openaiConfigured,
+                            fieldName: "openai_api_key" as const,
+                          },
+                          {
+                            id: "gemini-api-key",
+                            label: "Gemini API Key",
+                            placeholder: "AIza...",
+                            value: geminiKey,
+                            onChange: setGeminiKey,
+                            show: showGemini,
+                            onToggleShow: () => setShowGemini((v) => !v),
+                            configured: geminiConfigured,
+                            fieldName: "gemini_api_key" as const,
+                          },
+                          {
+                            id: "anthropic-api-key",
+                            label: "Anthropic (Claude) API Key",
+                            placeholder: "sk-ant-...",
+                            value: anthropicKey,
+                            onChange: setAnthropicKey,
+                            show: showAnthropic,
+                            onToggleShow: () => setShowAnthropic((v) => !v),
+                            configured: anthropicConfigured,
+                            fieldName: "anthropic_api_key" as const,
+                          },
+                        ].map((field) => (
+                          <div key={field.id} className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor={field.id}
+                                className="text-xs font-medium text-muted-foreground"
+                              >
+                                {field.label}
+                              </label>
+                              <span
+                                className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                                  field.configured
+                                    ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                                    : "bg-muted text-muted-foreground"
+                                }`}
+                              >
+                                {field.configured ? "Configured" : "Not configured"}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <div className="relative flex-1">
+                                <Input
+                                  id={field.id}
+                                  type={field.show ? "text" : "password"}
+                                  placeholder={field.placeholder}
+                                  value={field.value}
+                                  onChange={(e) => field.onChange(e.target.value)}
+                                  className="font-mono text-xs bg-muted/10 border-border/60 pr-10"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={field.onToggleShow}
+                                  aria-label={
+                                    field.show ? `Hide ${field.label}` : `Show ${field.label}`
+                                  }
+                                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                                >
+                                  {field.show ? (
+                                    <EyeOff className="size-3.5" />
+                                  ) : (
+                                    <Eye className="size-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                              {field.configured && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleSaveSettings({ [field.fieldName]: "" })}
+                                  aria-label={`Remove ${field.label}`}
+                                  className="shrink-0 gap-1 text-xs text-destructive border-destructive/30 hover:bg-destructive/10 hover:text-destructive"
+                                >
+                                  <Trash2 className="size-3.5" />
+                                  Remove
+                                </Button>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        ))}
 
                         <Button size="sm" className="mt-2 text-xs" onClick={handleSaveGeneralKeys}>
                           Save API Keys
