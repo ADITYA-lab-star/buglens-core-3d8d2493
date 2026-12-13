@@ -1,7 +1,8 @@
 import json
 import logging
-
 import re
+import time
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -42,6 +43,7 @@ async def analyze_code(
     _, api_key = await resolve_user_api_key(db, uid, request.preferred_model)
     llm = get_llm_service(request.preferred_model, api_key=api_key)
 
+    t0 = time.perf_counter()
     try:
         analysis: dict = await llm.analyze_code(request.code, request.language)
     except InvalidAPIKeyError:
@@ -52,6 +54,7 @@ async def analyze_code(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"AI analysis failed: {sanitize_key_from_message(str(exc), api_key)}",
         )
+    response_time_ms = round((time.perf_counter() - t0) * 1000)
 
     # Validate expected keys are present (LLM may hallucinate missing fields)
     bugs          = analysis.get("bugs", [])
@@ -72,6 +75,7 @@ async def analyze_code(
             "severity_level": severity,
             "status": "completed",
             "language": request.language,
+            "response_time_ms": response_time_ms,
         }
         result = await db.reviews.insert_one(review_data)
         review_id = str(result.inserted_id)
@@ -226,6 +230,7 @@ async def analyze_pr(
 
     # 3. Pass raw diff string to existing LLM review function
     llm = get_llm_service(request.preferred_model, api_key=api_key)
+    t0 = time.perf_counter()
     try:
         analysis: dict = await llm.analyze_code(diff_content, "diff")
     except InvalidAPIKeyError:
@@ -236,6 +241,7 @@ async def analyze_pr(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"AI analysis failed: {sanitize_key_from_message(str(exc), api_key)}",
         )
+    response_time_ms = round((time.perf_counter() - t0) * 1000)
 
     bugs = analysis.get("bugs", [])
     security = analysis.get("security_issues", [])
@@ -255,6 +261,7 @@ async def analyze_pr(
             "severity_level": severity,
             "status": "completed",
             "language": "diff",
+            "response_time_ms": response_time_ms,
         }
         result = await db.reviews.insert_one(review_data)
         review_id = str(result.inserted_id)

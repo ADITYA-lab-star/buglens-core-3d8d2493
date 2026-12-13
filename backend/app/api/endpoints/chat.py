@@ -211,6 +211,7 @@ async def _github_ingest_stream(
     # 4. Chunk + batch-embed + store — stream progress from the RAG service
     rag = RAGService(db)
     total_chunks_upserted = 0
+    done_metrics: dict[str, Any] = {}
 
     async for event in rag.ingest_repository_streaming(
         repo_name,
@@ -234,10 +235,20 @@ async def _github_ingest_stream(
             return
         elif event["type"] == "done":
             total_chunks_upserted = event["chunks_upserted"]
+            for metric_key in ("total_chunks", "total_elapsed_s", "chunks_per_sec"):
+                if metric_key in event:
+                    done_metrics[metric_key] = event[metric_key]
         elif event["type"] == "progress":
             yield f"event: progress\ndata: {json.dumps(event)}\n\n"
 
-    _done_payload = json.dumps({"chunks_upserted": total_chunks_upserted, "repo_name": repo_name, "files_indexed": len(files)})
+    _done_payload = json.dumps(
+        {
+            "chunks_upserted": total_chunks_upserted,
+            "repo_name": repo_name,
+            "files_indexed": len(files),
+            **done_metrics,
+        }
+    )
     yield f"event: done\ndata: {_done_payload}\n\n"
 
 

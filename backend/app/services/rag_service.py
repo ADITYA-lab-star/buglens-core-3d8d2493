@@ -22,6 +22,7 @@ so users only ever see their own repositories.
 
 import asyncio
 import logging
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -307,6 +308,7 @@ class RAGService:
         """
         api_key = self._get_api_key(gemini_api_key)
         collection = self._db.code_chunks
+        t0 = time.perf_counter()
 
         # Step 1 — Chunk all files
         all_docs: list[dict] = []
@@ -398,7 +400,24 @@ class RAGService:
             if start + EMBED_BATCH_SIZE < total_chunks:
                 await asyncio.sleep(0.5)
 
-        yield {"type": "done", "chunks_upserted": inserted}
+        total_elapsed_s = round(time.perf_counter() - t0, 3)
+        chunks_per_sec = round(total_chunks / max(total_elapsed_s, 0.001), 2)
+        logger.info(
+            "Streaming ingest '%s' (uid=%s): total_chunks=%d chunks_upserted=%d total_elapsed_s=%.3fs chunks_per_sec=%.2f",
+            repo_name,
+            uid,
+            total_chunks,
+            inserted,
+            total_elapsed_s,
+            chunks_per_sec,
+        )
+        yield {
+            "type": "done",
+            "chunks_upserted": inserted,
+            "total_chunks": total_chunks,
+            "total_elapsed_s": total_elapsed_s,
+            "chunks_per_sec": chunks_per_sec,
+        }
 
     # ------------------------------------------------------------------
     # query_repository — Atlas $vectorSearch pipeline
